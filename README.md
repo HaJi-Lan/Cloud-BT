@@ -4,7 +4,6 @@
 
 ## 一键安装
 
-已用 root 登录服务器后，直接在终端粘贴这一行。支持 Debian 和 Ubuntu 的 amd64、arm64 服务器。
 
 ```bash
 curl -fsSLo /root/cloud-bt-install.sh https://raw.githubusercontent.com/HaJi-Lan/Cloud-BT/main/install.sh && bash /root/cloud-bt-install.sh install
