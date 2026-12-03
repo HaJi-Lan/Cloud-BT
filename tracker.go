@@ -29,9 +29,13 @@ func normalizeTrackers(text string) (string, error) {
 		}
 		parsed, err := url.ParseRequestURI(address)
 		if err != nil || parsed.Hostname() == "" || parsed.User != nil || strings.Contains(address, "#") ||
-			strings.IndexFunc(address, unicode.IsSpace) >= 0 ||
-			(parsed.Scheme != "http" && parsed.Scheme != "https" && parsed.Scheme != "udp") {
-			return "", fmt.Errorf("第 %d 行不是有效的 HTTP、HTTPS 或 UDP Tracker 地址", index+1)
+			strings.IndexFunc(address, unicode.IsSpace) >= 0 {
+			return "", fmt.Errorf("第 %d 行不是有效的 Tracker 地址", index+1)
+		}
+		switch parsed.Scheme {
+		case "http", "https", "udp", "ws", "wss":
+		default:
+			return "", fmt.Errorf("第 %d 行的 Tracker 协议不受支持（可用 HTTP、HTTPS、UDP、WS、WSS）", index+1)
 		}
 		if seen[address] {
 			continue

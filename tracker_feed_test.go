@@ -17,6 +17,7 @@ import (
 func TestTrackerSubscriptionsKeepLastSuccessfulAddresses(t *testing.T) {
 	const manual = "udp://manual.example:80/announce"
 	const fetched = "https://tracker.example/announce"
+	const websocket = "wss://webtorrent.example/announce"
 	var failed atomic.Bool
 	var requests atomic.Int32
 	feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -25,7 +26,7 @@ func TestTrackerSubscriptionsKeepLastSuccessfulAddresses(t *testing.T) {
 			http.Error(w, "offline", http.StatusBadGateway)
 			return
 		}
-		fmt.Fprint(w, "# tracker list\r\n"+fetched+"\r\n"+fetched+"\r\n")
+		fmt.Fprint(w, "# tracker list\r\n"+fetched+"\r\n"+fetched+"\r\n\r\n"+websocket+"\r\n")
 	}))
 	defer feed.Close()
 
@@ -71,10 +72,11 @@ func TestTrackerSubscriptionsKeepLastSuccessfulAddresses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(view.Subscriptions[0].Addresses, "\n"); got != fetched {
+	if got := strings.Join(view.Subscriptions[0].Addresses, "\n"); got != fetched+"\n"+websocket {
 		t.Fatalf("fetched addresses: %q", got)
 	}
-	if got := engineList.Load(); got != manual+"\n\n"+fetched {
+	effective := manual + "\n\n" + fetched + "\n\n" + websocket
+	if got := engineList.Load(); got != effective {
 		t.Fatalf("effective tracker list: %q", got)
 	}
 	if _, err := panel.updateTrackerFeeds(ctx, false); err != nil || requests.Load() != 1 {
@@ -95,11 +97,23 @@ func TestTrackerSubscriptionsKeepLastSuccessfulAddresses(t *testing.T) {
 	status := view.Subscriptions[0]
 	if requests.Load() != 2 || status.Error == "" || status.LastSuccess == nil || previous == nil ||
 		!status.LastSuccess.Equal(*previous) ||
-		len(status.Addresses) != 1 || status.Addresses[0] != fetched {
+		strings.Join(status.Addresses, "\n") != fetched+"\n"+websocket {
 		t.Fatalf("previous result not retained after the automatic retry: %#v", status)
 	}
 	engineList.Store("")
-	if err := panel.syncTrackers(ctx); err != nil || engineList.Load() != manual+"\n\n"+fetched {
+	if err := panel.syncTrackers(ctx); err != nil || engineList.Load() != effective {
 		t.Fatalf("restore effective tracker list: %q, %v", engineList.Load(), err)
+	}
+}
+
+func TestTrackerFeedReportsInvalidSourceLine(t *testing.T) {
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "# Tracker list\n\nws://tracker.example/announce\n<html>")
+	}))
+	defer source.Close()
+
+	_, err := trackerFeedAddresses(context.Background(), source.Client(), source.URL)
+	if err == nil || !strings.Contains(err.Error(), "第 4 行") {
+		t.Fatalf("expected the original source line in the error, got %v", err)
 	}
 }

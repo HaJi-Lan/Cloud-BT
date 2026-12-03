@@ -62,11 +62,11 @@ bash cloud-bt-install.sh credentials
 
 ## Tracker 设置
 
-从主页面右上角进入「Tracker 设置」。在「Tracker 服务器列表」里可手动填写 HTTP、HTTPS 或 UDP 地址，每行一个地址，空行分组。
+从主页面右上角进入「Tracker 设置」。在「Tracker 服务器列表」里可手动填写 HTTP、HTTPS、UDP、WS 或 WSS 地址，每行一个地址，空行分组。
 
 「订阅列表」接受可通过公网访问的 HTTP 或 HTTPS 纯文本地址，每行一个 Tracker。点击「立即更新」可刷新全部订阅。服务每隔一分钟检查订阅，距离上次尝试已满 24 小时便自动更新，无需保持网页打开。更新成功后会在订阅下显示已获取的地址，失败时继续使用上一次成功的结果。
 
-手动地址和订阅地址会合并去重，并应用到现有和新建的公开任务。私有种子使用其原有 Tracker。应用全局 Tracker 需要 Transmission 4.0 或更新版本。
+手动地址和订阅地址会合并去重，并交给 Transmission。Transmission 4.x 会在现有和新建的公开任务中使用 HTTP、HTTPS 和 UDP Tracker。WS 和 WSS 地址会保存在面板里。私有种子使用其原有 Tracker。应用全局 Tracker 需要 Transmission 4.0 或更新版本。
 
 ## 运行状态
 

@@ -280,16 +280,18 @@ func trackerFeedAddresses(ctx context.Context, client *http.Client, source strin
 		return nil, errors.New("订阅内容超过 64 KiB")
 	}
 	text := strings.TrimPrefix(string(data), "\ufeff")
-	var candidates []string
-	for _, line := range strings.Split(text, "\n") {
-		line = strings.TrimSpace(line)
-		if line != "" && !strings.HasPrefix(line, "#") {
-			candidates = append(candidates, line)
+	lines := strings.Split(text, "\n")
+	for index, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), "#") {
+			lines[index] = ""
 		}
 	}
-	normalized, err := normalizeTrackers(strings.Join(candidates, "\n"))
-	if err != nil || normalized == "" {
-		return nil, errors.New("订阅需返回纯文本 Tracker 列表，每行一个地址")
+	normalized, err := normalizeTrackers(strings.Join(lines, "\n"))
+	if err != nil {
+		return nil, fmt.Errorf("订阅内容无效：%w", err)
 	}
-	return strings.Split(normalized, "\n"), nil
+	if normalized == "" {
+		return nil, errors.New("订阅未提供 Tracker 地址")
+	}
+	return strings.Fields(normalized), nil
 }
