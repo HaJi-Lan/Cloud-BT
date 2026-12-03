@@ -17,9 +17,13 @@ state=/var/lib/cloud-bt
 conf=/etc/cloud-bt
 https_conf=/etc/cloud-bt-https
 https_unit=cloud-bt-https.service
+https_storage=/root/Cloud-BT-ACME
+https_state=/var/lib/cloud-bt-acme
+legacy_https_state=/var/lib/cloud-bt-https
 unit_dir=/etc/systemd/system
 service_download_dir=$state/downloads
 mount_unit=$(systemd-escape --path --suffix=mount "$service_download_dir")
+https_mount_unit=$(systemd-escape --path --suffix=mount "$https_state")
 panel_binary=/usr/local/bin/cloud-bt
 
 find_source_dir() {
@@ -142,6 +146,53 @@ current_domain() {
   fi
 }
 
+prepare_https_storage() {
+  local directory contents legacy_contents= staging restart_legacy=false
+  for directory in "$https_storage" "$https_state" "$legacy_https_state"; do
+    [[ ! -L $directory && ( ! -e $directory || -d $directory ) ]] ||
+      die "$directory 必须是普通目录。"
+  done
+  if mountpoint -q -- "$https_state"; then
+    [[ $https_state -ef $https_storage ]] || die "$https_state 已挂载其他目录。"
+  else
+    install -d -m 0755 -o root -g root "$https_state"
+    contents=$(find "$https_state" -mindepth 1 -maxdepth 1 -print -quit)
+    [[ -z $contents ]] ||
+      die "$https_state 已包含文件，无法用作 ACME 挂载点。"
+  fi
+
+  contents=
+  if [[ -d $https_storage ]]; then
+    contents=$(find "$https_storage" -mindepth 1 -maxdepth 1 -print -quit)
+  fi
+  if [[ -n $contents ]]; then
+    [[ $(stat -c '%u' -- "$https_storage") == "$(id -u caddy)" ]] ||
+      die "$https_storage 已包含其他文件，请先将它们移出 ACME 目录。"
+  elif [[ -d $legacy_https_state ]]; then
+    legacy_contents=$(find "$legacy_https_state" -mindepth 1 -maxdepth 1 -print -quit)
+  fi
+  if [[ -n $legacy_contents ]]; then
+    staging=$(mktemp -d -- "$https_storage.XXXXXX")
+    if systemctl is-active --quiet "$https_unit"; then
+      if ! systemctl stop "$https_unit"; then
+        rmdir -- "$staging"
+        die '无法停止现有 HTTPS 服务。'
+      fi
+      restart_legacy=true
+    fi
+    # Retain the old state until the new storage has been populated.
+    if ! cp -a -- "$legacy_https_state/." "$staging/" ||
+      ! install -d -m 0700 -o caddy -g caddy "$staging" ||
+      ! mv -T -- "$staging" "$https_storage"; then
+      rm -rf -- "$staging"
+      if [[ $restart_legacy == true ]]; then systemctl start "$https_unit" || true; fi
+      die "无法将旧 ACME 数据迁移到 $https_storage。"
+    fi
+    printf '已将旧 ACME 数据迁移到 %s。\n' "$https_storage"
+  fi
+  install -d -m 0700 -o caddy -g caddy "$https_storage"
+}
+
 install_https() {
   local config_changed=false
   cat > "$temp_dir/Caddyfile" <<EOF
@@ -162,26 +213,37 @@ https://$domain {
 }
 EOF
   /usr/bin/caddy validate --config "$temp_dir/Caddyfile" --adapter caddyfile
+  cat > "$temp_dir/$https_mount_unit" <<EOF
+[Unit]
+Description=Cloud BT ACME storage
+RequiresMountsFor=$https_storage
+
+[Mount]
+What=$https_storage
+Where=$https_state
+Type=none
+Options=bind
+EOF
   cat > "$temp_dir/$https_unit" <<EOF
 [Unit]
 Description=Cloud BT HTTPS (Caddy)
 Wants=network-online.target cloud-bt.service
 After=network-online.target cloud-bt.service
+RequiresMountsFor=$https_state
 
 [Service]
 User=caddy
 Group=caddy
 ExecStart=/usr/bin/caddy run --config $https_conf/Caddyfile --adapter caddyfile
-Environment=XDG_DATA_HOME=/var/lib/cloud-bt-https
-Environment=XDG_CONFIG_HOME=/var/lib/cloud-bt-https
-StateDirectory=cloud-bt-https
-StateDirectoryMode=0700
+Environment=XDG_DATA_HOME=$https_state
+Environment=XDG_CONFIG_HOME=$https_state
 UMask=0077
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
+ReadWritePaths=$https_state
 PrivateTmp=true
 Restart=on-failure
 RestartSec=2s
@@ -189,10 +251,13 @@ RestartSec=2s
 [Install]
 WantedBy=multi-user.target
 EOF
-  if ! cmp -s "$temp_dir/Caddyfile" "$https_conf/Caddyfile" || ! cmp -s "$temp_dir/$https_unit" "$unit_dir/$https_unit"; then
+  prepare_https_storage
+  if ! cmp -s "$temp_dir/Caddyfile" "$https_conf/Caddyfile" ||
+    ! cmp -s "$temp_dir/$https_unit" "$unit_dir/$https_unit" ||
+    ! cmp -s "$temp_dir/$https_mount_unit" "$unit_dir/$https_mount_unit"; then
     install -d -m 0750 -o root -g caddy "$https_conf"
     install -m 0640 -o root -g caddy "$temp_dir/Caddyfile" "$https_conf/Caddyfile"
-    install -m 0644 "$temp_dir/$https_unit" "$unit_dir/$https_unit"
+    install -m 0644 "$temp_dir/$https_unit" "$temp_dir/$https_mount_unit" "$unit_dir/"
     systemctl daemon-reload
     config_changed=true
   fi
@@ -246,11 +311,13 @@ uninstall_cloud_bt() {
   if ((${#services[@]})); then
     systemctl disable --now "${services[@]}"
   fi
-  if [[ -f $unit_dir/$mount_unit ]]; then
-    systemctl stop "$mount_unit"
-  fi
+  for unit in "$https_mount_unit" "$mount_unit"; do
+    if [[ -f $unit_dir/$unit ]]; then
+      systemctl stop "$unit"
+    fi
+  done
   rm -f -- "$unit_dir/$https_unit" "$unit_dir/cloud-bt.service" "$unit_dir/cloud-bt-engine.service" \
-    "$unit_dir/$mount_unit" "$panel_binary"
+    "$unit_dir/$https_mount_unit" "$unit_dir/$mount_unit" "$panel_binary"
   systemctl daemon-reload
   printf 'Cloud BT 已卸载。下载文件、任务、设置及证书可在重新安装时继续使用。\n'
 }

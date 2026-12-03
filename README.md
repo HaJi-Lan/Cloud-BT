@@ -31,6 +31,8 @@ sudo bash install.sh install 8080 bt.example.com
 
 安装前将域名的 A 或 AAAA 记录指向服务器，并确保 Caddy 可使用公网 TCP 80、443 端口。Caddy 通过 ACME 向 Let's Encrypt 申请和自动续期证书，HTTP 会跳转到 HTTPS。站点使用 TLS 1.3，支持 HTTP/2（h2）。通过域名访问面板、下载文件和预览视频时都可断开 SSH。
 
+ACME 证书、私钥和账户数据保存在 `/root/Cloud-BT-ACME`，卸载后仍会保留。已有 HTTPS 部署重新运行安装菜单的选项 `1` 时，会将 `/var/lib/cloud-bt-https` 的旧数据迁移过去，并保留旧目录作为备份。
+
 浏览器仍可能按文件类型或安全检测结果提示风险。
 
 ### 使用 SSH 隧道
