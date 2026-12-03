@@ -7,12 +7,12 @@
 已用 root 登录服务器后，直接在终端粘贴这一行。支持 Debian 和 Ubuntu 的 amd64、arm64 服务器。
 
 ```bash
-installer=$(curl -fsSL https://raw.githubusercontent.com/HaJi-Lan/Cloud-BT/main/install.sh) && bash -c "$installer" -- install
+curl -fsSLo /root/cloud-bt-install.sh https://raw.githubusercontent.com/HaJi-Lan/Cloud-BT/main/install.sh && bash /root/cloud-bt-install.sh install
 ```
 
 脚本会直接进入安装流程并下载完整源码。看到 HTTPS 提示时，输入已解析到服务器的域名，或直接回车使用 SSH 隧道。
 
-需要打开管理菜单时，去掉命令末尾的 `-- install`。若服务器上已有完整源码，在源码目录运行 `bash install.sh` 也可打开菜单。
+安装后可运行 `bash /root/cloud-bt-install.sh` 打开管理菜单。若服务器上已有完整源码，在源码目录运行 `bash install.sh` 也可打开菜单。
 
 菜单提供「安装脚本」「卸载脚本」「重启脚本」「仅升级网页面板」四个选项。
 
