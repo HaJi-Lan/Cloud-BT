@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cloud BT</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header class="masthead">
+      <h1>Cloud BT</h1>
+      <nav aria-label="面板导航">
+        <span id="connection" role="status">正在连接</span>
+        <a id="tracker-link" href="/?panel=trackers">Tracker 设置</a>
+        <a id="transfer-link" href="/?panel=transfer">传输</a>
+        <a id="dashboard-link" href="/" hidden>返回下载面板</a>
+      </nav>
+    </header>
+
+    <div id="dashboard">
+      <section class="panel" aria-labelledby="add-title">
+        <h2 id="add-title">新建下载</h2>
+        <form id="download-form">
+          <div class="download-controls">
+            <div class="download-source">
+              <input id="magnet" type="text" aria-label="磁力链接" placeholder="粘贴磁力链接，或选择种子文件" maxlength="16384" autocomplete="off" spellcheck="false">
+              <div id="selected-torrent" class="selected-torrent" hidden>
+                <span id="torrent-name"></span>
+                <button id="clear-torrent" type="button" class="secondary">清除种子</button>
+              </div>
+            </div>
+            <div class="download-actions">
+              <input id="torrent" type="file" accept=".torrent,application/x-bittorrent" hidden>
+              <button id="choose-torrent" type="button" class="secondary">选择种子</button>
+              <button id="add-download" type="submit">添加下载</button>
+            </div>
+          </div>
+          <p id="notice" role="status" hidden></p>
+        </form>
+      </section>
+
+      <section class="panel" aria-labelledby="tasks-title">
+        <header class="section-head">
+          <h2 id="tasks-title">下载任务</h2>
+          <div class="task-summary">
+            <span>当前 BT 端口 <strong id="peer-port">—</strong></span>
+            <span>下载盘可用 <strong id="disk-space">—</strong></span>
+            <span id="task-count"></span>
+          </div>
+        </header>
+        <p id="empty" hidden>暂无任务。添加磁力链接或上传种子后，任务会显示在这里。</p>
+        <ul id="tasks" class="list"></ul>
+      </section>
+
+      <section id="file-panel" class="panel" aria-labelledby="files-title" hidden>
+        <header class="section-head">
+          <h2 id="files-title">任务文件</h2>
+          <button id="close-files" type="button" class="secondary">收起</button>
+        </header>
+        <p id="file-task"></p>
+        <ul id="files" class="list"></ul>
+      </section>
+      <dialog id="video-preview" aria-labelledby="video-title">
+        <div class="section-head">
+          <h2 id="video-title">视频预览</h2>
+          <button id="close-video" type="button" class="secondary" autofocus>关闭</button>
+        </div>
+        <p id="video-name" class="detail"></p>
+        <div id="video-player"></div>
+        <p id="video-status" class="detail" role="status" hidden></p>
+      </dialog>
+    </div>
+
+    <div id="tracker-settings" hidden>
+      <section class="panel" aria-labelledby="tracker-servers-title">
+        <h2 id="tracker-servers-title">Tracker 服务器列表</h2>
+        <form id="tracker-form">
+          <label for="tracker-list">手动添加服务器，每行一个 HTTP、HTTPS 或 UDP 地址，空行分组。</label>
+          <textarea id="tracker-list" rows="5" spellcheck="false" disabled></textarea>
+          <button id="save-trackers" type="submit" disabled>保存服务器列表</button>
+          <p id="tracker-notice" role="status" hidden></p>
+        </form>
+      </section>
+      <section class="panel" aria-labelledby="tracker-subscriptions-title">
+        <header class="section-head">
+          <h2 id="tracker-subscriptions-title">订阅列表</h2>
+          <button id="refresh-subscriptions" type="button" class="secondary" disabled>立即更新</button>
+        </header>
+        <p class="tracker-help">订阅每天自动更新，获取的地址与手动地址共同用于公开任务。</p>
+        <form id="subscription-form">
+          <input id="subscription-url" type="url" aria-label="订阅地址" placeholder="公开的 HTTP 或 HTTPS 纯文本订阅地址" maxlength="4096" required autocomplete="off" spellcheck="false" disabled>
+          <button id="add-subscription" type="submit" disabled>添加订阅</button>
+        </form>
+        <p id="subscription-notice" role="status" hidden></p>
+        <p id="subscription-empty" hidden>暂无订阅。</p>
+        <ul id="subscriptions" class="list"></ul>
+      </section>
+    </div>
+
+    <section id="transfer-settings" class="panel" aria-labelledby="transfer-title" hidden>
+      <h2 id="transfer-title">传输</h2>
+      <form id="transfer-form">
+        <fieldset id="transfer-fields" disabled>
+          <div class="transfer-row">
+            <label for="transfer-dht">允许加入到公用 DHT 网络</label>
+            <input id="transfer-dht" type="checkbox">
+          </div>
+          <div class="transfer-row">
+            <div>
+              <label for="transfer-anti-leech">启用反吸血保护</label>
+              <p class="detail" id="transfer-rules">通过 IP 规则列表屏蔽已知异常节点。</p>
+            </div>
+            <input id="transfer-anti-leech" type="checkbox" aria-describedby="transfer-rules">
+          </div>
+          <div class="transfer-row">
+            <label for="transfer-encryption">协议加密（防范 BT 协议过滤）</label>
+            <select id="transfer-encryption">
+              <option value="allowed">允许加密</option>
+              <option value="preferred">优先加密</option>
+              <option value="required">强制加密</option>
+            </select>
+          </div>
+          <div class="transfer-row">
+            <label for="transfer-utp">为 BT 连接启用 uTP 传输协议</label>
+            <input id="transfer-utp" type="checkbox">
+          </div>
+          <button type="submit">保存传输设置</button>
+        </fieldset>
+        <p id="transfer-notice" role="status" hidden></p>
+      </form>
+    </section>
+  </main>
+
+  <template id="task-row">
+    <li class="task">
+      <div class="task-body">
+        <h3 data-name></h3>
+        <progress max="100" aria-label="下载进度"></progress>
+        <p class="detail" data-detail></p>
+        <p class="error" data-error hidden></p>
+      </div>
+      <div class="task-actions">
+        <button type="button" class="secondary" data-action="files">文件</button>
+        <button type="button" class="secondary" data-action="toggle">暂停</button>
+        <button type="button" class="secondary" data-action="remove">移除</button>
+      </div>
+    </li>
+  </template>
+  <template id="subscription-row">
+    <li class="subscription">
+      <div class="section-head">
+        <h3 data-url></h3>
+        <button type="button" class="secondary" data-remove>移除</button>
+      </div>
+      <p class="detail" data-status></p>
+      <p class="error" data-error hidden></p>
+      <details data-results hidden>
+        <summary></summary>
+        <ul class="subscription-addresses"></ul>
+      </details>
+    </li>
+  </template>
+</body>
+</html>

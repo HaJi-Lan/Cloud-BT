@@ -1,0 +1,508 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+die() {
+  printf '%s\n' "$*" >&2
+  exit 1
+}
+
+trap 'printf "安装在第 %s 行中断。\n" "$LINENO" >&2' ERR
+
+[[ $EUID -eq 0 ]] || die '请使用 sudo bash install.sh 或以 root 运行。'
+[[ -r /etc/debian_version ]] && command -v apt-get >/dev/null || die '需要 Debian 系发行版。'
+[[ -d /run/systemd/system ]] || die '需要正在运行的 systemd。'
+
+download_dir=/root/Cloud-BT
+state=/var/lib/cloud-bt
+conf=/etc/cloud-bt
+https_conf=/etc/cloud-bt-https
+https_unit=cloud-bt-https.service
+unit_dir=/etc/systemd/system
+service_download_dir=$state/downloads
+mount_unit=$(systemd-escape --path --suffix=mount "$service_download_dir")
+panel_binary=/usr/local/bin/cloud-bt
+
+find_source_dir() {
+  source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+  [[ -f $source_dir/go.mod && -f $source_dir/main.go && -f $source_dir/web/index.html ]] ||
+    die '请将整个项目目录上传到服务器，再运行 install.sh。'
+  case $source_dir/ in
+    "$download_dir/"*) die "请将安装源码移到 $download_dir 之外，该目录用于存放下载文件。" ;;
+  esac
+}
+
+prepare_panel_build() {
+  local version=1.26.11 arch checksum archive toolchain cache=/var/cache/cloud-bt
+  case $(dpkg --print-architecture) in
+    amd64)
+      arch=amd64
+      checksum=9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec
+      ;;
+    arm64)
+      arch=arm64
+      checksum=6c2f29b458b5add0835f18b776f69c8881a6d88428f1484a6da55755e620757e
+      ;;
+    *) die '安装脚本支持 amd64 和 arm64。' ;;
+  esac
+  umask 077
+  temp_dir=$(mktemp -d)
+  trap 'rm -rf -- "$temp_dir"' EXIT
+  install -d -m 0700 "$cache" "$cache/go-build"
+  archive="go$version.linux-$arch.tar.gz"
+  toolchain="$cache/go$version-linux-$arch"
+  if [[ ! -x $toolchain/bin/go ]]; then
+    curl -fLsS --retry 3 --connect-timeout 15 --max-time 180 \
+      "https://go.dev/dl/$archive" -o "$temp_dir/$archive"
+    printf '%s  %s\n' "$checksum" "$temp_dir/$archive" | sha256sum --check --status ||
+      die 'Go 安装包 SHA-256 校验失败。'
+    # Extract on the cache filesystem and publish the verified toolchain atomically.
+    local staging
+    staging=$(mktemp -d "$cache/.go-XXXXXXXX")
+    if ! tar -xzf "$temp_dir/$archive" -C "$staging" || ! mv -T -- "$staging/go" "$toolchain"; then
+      rm -rf -- "$staging"
+      die '无法保存 Go 工具链。'
+    fi
+    rmdir -- "$staging"
+  fi
+  (
+    cd -- "$source_dir"
+    CGO_ENABLED=0 GOTOOLCHAIN=local GOWORK=off GOCACHE="$cache/go-build" \
+      "$toolchain/bin/go" build -trimpath -o "$temp_dir/cloud-bt" .
+  )
+}
+
+write_panel_auth() {
+  local password
+  password=$(sed -n 's/^CLOUDBT_PASSWORD=//p' "$conf/web.env")
+  [[ $password =~ ^[a-f0-9]{48}$ ]] || die '请检查 /etc/cloud-bt/web.env 中的面板密码。'
+  printf 'user = "admin:%s"\n' "$password" > "$temp_dir/curl.conf"
+}
+
+wait_for_panel() {
+  local web_port=$1 attempt
+  for attempt in {1..15}; do
+    if curl --noproxy '*' --config "$temp_dir/curl.conf" -fsS --connect-timeout 1 --max-time 2 \
+      "http://127.0.0.1:$web_port/api/tasks" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+deploy_panel_binary() {
+  install -m 0755 "$1" "$panel_binary.new" && mv -fT -- "$panel_binary.new" "$panel_binary"
+}
+
+upgrade_panel() {
+  [[ -x $panel_binary && -f $unit_dir/cloud-bt.service ]] || die '请先安装 Cloud BT。'
+  local web_port
+  web_port=$(sed -n 's/^Environment=CLOUDBT_PORT=//p' "$unit_dir/cloud-bt.service")
+  [[ -n $web_port ]] || die '无法读取当前面板端口。'
+  systemctl is-active --quiet cloud-bt-engine.service || die '请先启动 Transmission 下载引擎。'
+  find_source_dir
+  prepare_panel_build
+  write_panel_auth
+  wait_for_panel "$web_port" || die '现有面板未通过连接检查，请先恢复服务。'
+  cp -- "$panel_binary" "$temp_dir/cloud-bt.previous"
+  deploy_panel_binary "$temp_dir/cloud-bt"
+  if systemctl restart cloud-bt.service && wait_for_panel "$web_port"; then
+    printf '网页面板已升级，Transmission 下载任务继续运行。\n'
+    return
+  fi
+  journalctl -u cloud-bt.service -n 25 --no-pager >&2
+  if deploy_panel_binary "$temp_dir/cloud-bt.previous" && systemctl restart cloud-bt.service && wait_for_panel "$web_port"; then
+    die '新面板未通过启动检查，已恢复上一版本。'
+  fi
+  die '新面板未通过启动检查，回滚后服务仍未恢复，请查看日志。'
+}
+
+valid_domain() {
+  local domain=$1
+  local label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
+  [[ ${#domain} -le 253 && $domain =~ ^($label\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$ ]]
+}
+
+current_domain() {
+  if [[ -f $https_conf/Caddyfile ]]; then
+    sed -n 's|^https://\([^ ]*\) {$|\1|p' "$https_conf/Caddyfile"
+  fi
+}
+
+install_https() {
+  local config_changed=false
+  cat > "$temp_dir/Caddyfile" <<EOF
+{
+	admin off
+	servers :443 {
+		protocols h1 h2
+	}
+}
+
+https://$domain {
+	tls {
+		protocols tls1.3
+		ca https://acme-v02.api.letsencrypt.org/directory
+	}
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:$web_port
+}
+EOF
+  /usr/bin/caddy validate --config "$temp_dir/Caddyfile" --adapter caddyfile
+  cat > "$temp_dir/$https_unit" <<EOF
+[Unit]
+Description=Cloud BT HTTPS (Caddy)
+Wants=network-online.target cloud-bt.service
+After=network-online.target cloud-bt.service
+
+[Service]
+User=caddy
+Group=caddy
+ExecStart=/usr/bin/caddy run --config $https_conf/Caddyfile --adapter caddyfile
+Environment=XDG_DATA_HOME=/var/lib/cloud-bt-https
+Environment=XDG_CONFIG_HOME=/var/lib/cloud-bt-https
+StateDirectory=cloud-bt-https
+StateDirectoryMode=0700
+UMask=0077
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  if ! cmp -s "$temp_dir/Caddyfile" "$https_conf/Caddyfile" || ! cmp -s "$temp_dir/$https_unit" "$unit_dir/$https_unit"; then
+    install -d -m 0750 -o root -g caddy "$https_conf"
+    install -m 0640 -o root -g caddy "$temp_dir/Caddyfile" "$https_conf/Caddyfile"
+    install -m 0644 "$temp_dir/$https_unit" "$unit_dir/$https_unit"
+    systemctl daemon-reload
+    config_changed=true
+  fi
+  systemctl enable "$https_unit"
+  local action=start
+  if [[ $config_changed == true ]]; then action=restart; fi
+  if ! systemctl "$action" "$https_unit"; then
+    journalctl -u "$https_unit" -n 25 --no-pager >&2
+    die 'HTTPS 服务启动失败，请根据日志检查 TCP 80 和 443 端口。'
+  fi
+}
+
+wait_for_https() {
+  printf '正在等待 ACME 签发证书并检查 HTTPS…\n'
+  local attempt http_version
+  for attempt in {1..30}; do
+    if http_version=$(curl --noproxy '*' --resolve "$domain:443:127.0.0.1" --config "$temp_dir/curl.conf" \
+      --http2 --tlsv1.3 --tls-max 1.3 -fsS --connect-timeout 1 --max-time 2 \
+      -o /dev/null -w '%{http_version}' "https://$domain/api/tasks" 2>/dev/null) && [[ $http_version == 2 ]]; then
+      return
+    fi
+    if ! systemctl is-active --quiet "$https_unit"; then
+      break
+    fi
+    sleep 1
+  done
+  journalctl -u "$https_unit" -n 25 --no-pager >&2
+  die "HTTPS 尚未通过检查。请检查 $domain 的 DNS 和公网 TCP 80、443，再查看 HTTPS 服务日志。"
+}
+
+restart_cloud_bt() {
+  [[ -f $unit_dir/cloud-bt.service && -f $unit_dir/cloud-bt-engine.service ]] || die '请先安装 Cloud BT。'
+  local unit services=(cloud-bt-engine.service cloud-bt.service)
+  if [[ -f $unit_dir/$https_unit ]]; then
+    services+=("$https_unit")
+  fi
+  systemctl restart "${services[@]}"
+  for unit in "${services[@]}"; do
+    systemctl is-active --quiet "$unit" || die "$unit 未成功重启。"
+  done
+  printf 'Cloud BT 服务已重启。\n'
+}
+
+uninstall_cloud_bt() {
+  local services=() unit
+  for unit in "$https_unit" cloud-bt.service cloud-bt-engine.service; do
+    if [[ -f $unit_dir/$unit ]]; then
+      services+=("$unit")
+    fi
+  done
+  if ((${#services[@]})); then
+    systemctl disable --now "${services[@]}"
+  fi
+  if [[ -f $unit_dir/$mount_unit ]]; then
+    systemctl stop "$mount_unit"
+  fi
+  rm -f -- "$unit_dir/$https_unit" "$unit_dir/cloud-bt.service" "$unit_dir/cloud-bt-engine.service" \
+    "$unit_dir/$mount_unit" "$panel_binary"
+  systemctl daemon-reload
+  printf 'Cloud BT 已卸载。下载文件、任务、设置及证书可在重新安装时继续使用。\n'
+}
+
+install_cloud_bt() {
+  local web_port=${1-} domain=${2-} previous_domain
+  find_source_dir
+  if [[ -z $web_port && -f $unit_dir/cloud-bt.service ]]; then
+    web_port=$(sed -n 's/^Environment=CLOUDBT_PORT=//p' "$unit_dir/cloud-bt.service")
+  fi
+  web_port=${web_port:-8080}
+  [[ $web_port =~ ^[1-9][0-9]{0,4}$ ]] && (( web_port > 1023 && web_port <= 65535 )) ||
+    die '网页端口应在 1024–65535 之间。'
+  rpc_port=19091
+  peer_port=51415
+  [[ $web_port != "$rpc_port" && $web_port != "$peer_port" ]] || die '网页端口与下载服务端口冲突。'
+
+  previous_domain=$(current_domain)
+  if [[ -z $domain && $# -lt 2 && -t 0 ]]; then
+    if [[ -n $previous_domain ]]; then
+      printf '输入 HTTPS 域名，直接回车继续使用 %s。\n' "$previous_domain"
+    else
+      printf '输入已解析到本服务器的域名以启用 HTTPS，直接回车使用 SSH 隧道。\n'
+    fi
+    read -r domain || die '未读取到域名输入。'
+  fi
+  domain=${domain:-$previous_domain}
+  domain=${domain,,}
+  domain=${domain%.}
+  if [[ -n $domain ]]; then
+    valid_domain "$domain" || die '请输入有效的完整域名，例如 bt.example.com。'
+    printf 'HTTPS 域名为 %s，请将 DNS 指向本服务器，并开放公网 TCP 80 和 443。\n' "$domain"
+  fi
+  if [[ -z $domain && -f $unit_dir/$https_unit ]]; then
+    die '现有 HTTPS 配置缺少域名，请运行安装并输入域名。'
+  fi
+
+  stock_installed=$(dpkg-query -W -f='${db:Status-Status}' transmission-daemon 2>/dev/null || true)
+  packages=(ca-certificates curl ffmpeg openssl transmission-daemon)
+  if [[ -n $domain ]]; then
+    caddy_installed=$(dpkg-query -W -f='${db:Status-Status}' caddy 2>/dev/null || true)
+    packages+=(caddy)
+  fi
+  apt-get update
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${packages[@]}"
+  if [[ $stock_installed != installed ]]; then
+    systemctl disable --now transmission-daemon.service
+  fi
+  if [[ -n $domain && $caddy_installed != installed ]]; then
+    systemctl disable --now caddy.service
+  fi
+
+  prepare_panel_build
+
+  if ! id cloud-bt >/dev/null 2>&1; then
+    useradd --system --user-group --home-dir "$state" --shell /usr/sbin/nologin cloud-bt
+  fi
+  install -d -m 0700 "$conf"
+  install -d -m 0750 -o root -g cloud-bt "$state"
+  install -d -m 0750 -o cloud-bt -g cloud-bt "$state/transmission"
+  install -d -m 0700 -o cloud-bt -g cloud-bt "$state/panel"
+
+  if [[ ! -e $conf/web.env ]]; then
+    web_password=$(openssl rand -hex 24)
+    rpc_password=$(openssl rand -hex 24)
+    printf 'CLOUDBT_PASSWORD=%s\nCLOUDBT_RPC_PASSWORD=%s\n' "$web_password" "$rpc_password" > "$temp_dir/web.env"
+    install -m 0600 "$temp_dir/web.env" "$conf/web.env"
+  fi
+  web_password=$(sed -n 's/^CLOUDBT_PASSWORD=//p' "$conf/web.env")
+  rpc_password=$(sed -n 's/^CLOUDBT_RPC_PASSWORD=//p' "$conf/web.env")
+  [[ $web_password =~ ^[a-f0-9]{48}$ && $rpc_password =~ ^[a-f0-9]{48}$ ]] ||
+    die '请检查 /etc/cloud-bt/web.env 中的 48 位十六进制密码。'
+
+  if [[ ! -e $state/transmission/settings.json ]]; then
+    cat > "$temp_dir/settings.json" <<EOF
+{
+  "download-dir": "$service_download_dir",
+  "incomplete-dir-enabled": false,
+  "peer-port": $peer_port,
+  "peer-port-random-on-start": false,
+  "port-forwarding-enabled": false,
+  "start-added-torrents": true,
+  "rpc-enabled": true,
+  "rpc-bind-address": "127.0.0.1",
+  "rpc-port": $rpc_port,
+  "rpc-url": "/transmission/",
+  "rpc-authentication-required": true,
+  "rpc-username": "cloud-bt",
+  "rpc-password": "$rpc_password",
+  "rpc-whitelist-enabled": true,
+  "rpc-whitelist": "127.0.0.1",
+  "rpc-host-whitelist-enabled": true
+}
+EOF
+    install -m 0600 -o cloud-bt -g cloud-bt "$temp_dir/settings.json" "$state/transmission/settings.json"
+  fi
+
+  cat > "$temp_dir/$mount_unit" <<EOF
+[Unit]
+Description=Cloud BT download storage
+RequiresMountsFor=$download_dir
+
+[Mount]
+What=$download_dir
+Where=$service_download_dir
+Type=none
+Options=bind
+EOF
+
+  cat > "$temp_dir/cloud-bt-engine.service" <<EOF
+[Unit]
+Description=Cloud BT Transmission Engine
+After=network.target
+RequiresMountsFor=$service_download_dir
+
+[Service]
+User=cloud-bt
+Group=cloud-bt
+UMask=0077
+ExecStart=/usr/bin/transmission-daemon --foreground --config-dir $state/transmission
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=60s
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=$state/transmission $service_download_dir
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  cat > "$temp_dir/cloud-bt.service" <<EOF
+[Unit]
+Description=Cloud BT Web Panel
+Wants=cloud-bt-engine.service
+After=cloud-bt-engine.service
+RequiresMountsFor=$service_download_dir
+
+[Service]
+User=cloud-bt
+Group=cloud-bt
+EnvironmentFile=$conf/web.env
+Environment=CLOUDBT_PORT=$web_port
+Environment=CLOUDBT_RPC_PORT=$rpc_port
+Environment=CLOUDBT_DOWNLOAD_DIR=$service_download_dir
+ExecStart=/usr/local/bin/cloud-bt
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=$state/panel
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  for directory in "$download_dir" "$service_download_dir"; do
+    [[ ! -L $directory && ( ! -e $directory || -d $directory ) ]] ||
+      die "$directory 必须是普通目录。"
+  done
+
+  if mountpoint -q -- "$service_download_dir"; then
+    [[ $service_download_dir -ef $download_dir ]] || die "$service_download_dir 已挂载其他目录。"
+  else
+    destination_contents=
+    if [[ -d $download_dir ]]; then
+      destination_contents=$(find "$download_dir" -mindepth 1 -maxdepth 1 -print -quit)
+      if [[ -n $destination_contents && $(stat -c '%u' -- "$download_dir") != "$(id -u cloud-bt)" ]]; then
+        die "$download_dir 已包含其他文件，请先将它们移出下载目录。"
+      fi
+    fi
+
+    # Stop old services before inspecting and moving the download tree.
+    old_services=false
+    if [[ -f $unit_dir/cloud-bt-engine.service ]]; then
+      systemctl stop cloud-bt.service cloud-bt-engine.service
+      old_services=true
+    fi
+    source_contents=
+    if [[ -d $service_download_dir ]]; then
+      source_contents=$(find "$service_download_dir" -mindepth 1 -maxdepth 1 -print -quit)
+    fi
+    if [[ -n $source_contents ]]; then
+      if [[ -n $destination_contents ]] || ! mv -T -- "$service_download_dir" "$download_dir"; then
+        if [[ $old_services == true ]]; then
+          systemctl start cloud-bt-engine.service cloud-bt.service || true
+        fi
+        die "无法将旧下载目录迁移到 $download_dir，请检查目标目录及剩余磁盘空间。"
+      fi
+    fi
+    install -d -m 0750 -o cloud-bt -g cloud-bt "$download_dir"
+    install -d -m 0755 -o root -g root "$service_download_dir"
+  fi
+
+  install -d -m 0755 /usr/local/bin
+  deploy_panel_binary "$temp_dir/cloud-bt"
+  local engine_action=start
+  if ! cmp -s "$temp_dir/cloud-bt-engine.service" "$unit_dir/cloud-bt-engine.service"; then
+    engine_action=restart
+  fi
+  install -m 0644 "$temp_dir/cloud-bt-engine.service" "$temp_dir/cloud-bt.service" "$temp_dir/$mount_unit" "$unit_dir/"
+  systemctl daemon-reload
+  systemctl start "$mount_unit"
+  [[ $service_download_dir -ef $download_dir ]] || die "下载目录挂载未指向 $download_dir。"
+  systemctl enable cloud-bt-engine.service cloud-bt.service
+  systemctl "$engine_action" cloud-bt-engine.service
+  systemctl restart cloud-bt.service
+
+  write_panel_auth
+  if ! wait_for_panel "$web_port"; then
+    journalctl -u cloud-bt -u cloud-bt-engine -n 25 --no-pager >&2
+    die '服务未通过启动检查，请根据日志排查。'
+  fi
+
+  if [[ -n $domain ]]; then
+    install_https
+    wait_for_https
+  fi
+  printf '\nCloud BT 已启动。\n'
+  printf '账号：admin\n密码：%s\n' "$web_password"
+  printf '下载目录：%s\n' "$download_dir"
+  if [[ -n $domain ]]; then
+    printf '浏览器打开 https://%s/ 。\n' "$domain"
+  else
+    printf '在本地电脑执行：ssh -N -o ExitOnForwardFailure=yes -L %s:127.0.0.1:%s 用户名@服务器IP\n' "$web_port" "$web_port"
+    printf '保持 SSH 连接，浏览器打开 http://127.0.0.1:%s/ 。\n' "$web_port"
+  fi
+}
+
+action=${1-}
+if [[ -z $action ]]; then
+  printf '1. 安装脚本\n2. 卸载脚本\n3. 重启脚本\n4. 仅升级网页面板\n请选择 [1-4]：'
+  read -r action || die '未读取到菜单选项。'
+else
+  shift
+fi
+
+exec 9>/run/lock/cloud-bt-install.lock
+flock -n 9 || die '已有 Cloud BT 管理操作正在运行。'
+case $action in
+  1|install)
+    [[ $# -le 2 ]] || die '用法：sudo bash install.sh install [网页端口] [域名]'
+    install_cloud_bt "$@"
+    ;;
+  2|uninstall)
+    [[ $# -eq 0 ]] || die '用法：sudo bash install.sh uninstall'
+    uninstall_cloud_bt
+    ;;
+  3|restart)
+    [[ $# -eq 0 ]] || die '用法：sudo bash install.sh restart'
+    restart_cloud_bt
+    ;;
+  4|upgrade)
+    [[ $# -eq 0 ]] || die '用法：sudo bash install.sh upgrade'
+    upgrade_panel
+    ;;
+  *)
+    if [[ $action =~ ^[1-9][0-9]{3,4}$ && $# -eq 0 ]]; then
+      install_cloud_bt "$action"
+    else
+      die '请选择菜单中的 1、2、3 或 4。'
+    fi
+    ;;
+esac
