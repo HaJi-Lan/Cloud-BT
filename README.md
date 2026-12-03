@@ -4,25 +4,27 @@
 
 ## 一键安装
 
-在使用 systemd 的 Debian 或 Ubuntu 服务器上，以 root 用户运行。支持 amd64 和 arm64。
+已用 root 登录服务器后，直接在终端粘贴这一行。支持 Debian 和 Ubuntu 的 amd64、arm64 服务器。
 
 ```bash
-installer=$(curl -fsSL https://raw.githubusercontent.com/HaJi-Lan/Cloud-BT/main/install.sh) && bash -c "$installer"
+installer=$(curl -fsSL https://raw.githubusercontent.com/HaJi-Lan/Cloud-BT/main/install.sh) && bash -c "$installer" -- install
 ```
 
-选择 `1` 安装。脚本会自动下载完整源码，再提示你输入已解析到服务器的域名以启用 HTTPS。直接回车可使用 SSH 隧道。若服务器上已有完整源码，在源码目录运行 `bash install.sh` 也可打开同一菜单。
+脚本会直接进入安装流程并下载完整源码。看到 HTTPS 提示时，输入已解析到服务器的域名，或直接回车使用 SSH 隧道。
 
-脚本提供「安装脚本」「卸载脚本」「重启脚本」「仅升级网页面板」四个选项。
+需要打开管理菜单时，去掉命令末尾的 `-- install`。若服务器上已有完整源码，在源码目录运行 `bash install.sh` 也可打开菜单。
 
-- 安装或升级时，可输入已解析到服务器的完整域名，例如 `bt.example.com`。安装通过 APT 获取 Transmission、FFmpeg 和 HTTPS 所需的 Caddy，并从 Go 官方站点获取经 SHA-256 校验的编译器。
+菜单提供「安装脚本」「卸载脚本」「重启脚本」「仅升级网页面板」四个选项。
+
+- 安装时，可输入已解析到服务器的完整域名，例如 `bt.example.com`。安装通过 APT 获取 Transmission、FFmpeg 和 HTTPS 所需的 Caddy，并从 Go 官方站点获取经 SHA-256 校验的编译器。
 - 卸载会停止服务并移除程序。下载文件、任务、设置和证书会保留下来，可在重新安装时继续使用。
 - 重启会重启下载引擎、面板以及已配置的 HTTPS 服务。
-- 仅升级网页面板时，在更新后的源码目录运行 `sudo bash install.sh upgrade`。脚本复用已校验的 Go 工具链，只重启面板，Transmission 会继续下载。启动检查失败时会尝试恢复上一版本。
+- 仅升级网页面板时，在更新后的源码目录运行 `bash install.sh upgrade`。脚本复用已校验的 Go 工具链，只重启面板，Transmission 会继续下载。启动检查失败时会尝试恢复上一版本。
 
 默认的面板内部端口是 `8080`。自动化安装可指定内部端口和域名。
 
 ```bash
-sudo bash install.sh install 8080 bt.example.com
+bash install.sh install 8080 bt.example.com
 ```
 
 ## 打开面板
@@ -31,7 +33,7 @@ sudo bash install.sh install 8080 bt.example.com
 
 安装前将域名的 A 或 AAAA 记录指向服务器，并确保 Caddy 可使用公网 TCP 80、443 端口。Caddy 通过 ACME 向 Let's Encrypt 申请和自动续期证书，HTTP 会跳转到 HTTPS。站点使用 TLS 1.3，支持 HTTP/2（h2）。通过域名访问面板、下载文件和预览视频时都可断开 SSH。
 
-ACME 证书、私钥和账户数据保存在 `/root/Cloud-BT-ACME`，卸载后仍会保留。已有 HTTPS 部署重新运行安装菜单的选项 `1` 时，会将 `/var/lib/cloud-bt-https` 的旧数据迁移过去，并保留旧目录作为备份。
+ACME 证书、私钥和账户数据保存在 `/root/Cloud-BT-ACME`，卸载后仍会保留。已有 HTTPS 部署重新运行一键安装命令时，会将 `/var/lib/cloud-bt-https` 的旧数据迁移过去，并保留旧目录作为备份。
 
 浏览器仍可能按文件类型或安全检测结果提示风险。
 
@@ -79,6 +81,8 @@ sudo sed -n 's/^CLOUDBT_PASSWORD=//p' /etc/cloud-bt/web.env
 手动地址和订阅地址会合并去重，并应用到现有和新建的公开任务。私有种子使用其原有 Tracker。应用全局 Tracker 需要 Transmission 4.0 或更新版本。
 
 ## 运行状态
+
+服务器需运行 systemd。安装脚本会注册服务并设置开机自启，退出 root 会话或断开 SSH 后，服务器上的下载任务会继续运行。
 
 查看状态与日志
 
