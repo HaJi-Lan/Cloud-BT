@@ -71,6 +71,16 @@
         <div id="video-player"></div>
         <p id="video-status" class="detail" role="status" hidden></p>
       </dialog>
+      <dialog id="archive-preview" aria-labelledby="archive-title">
+        <header class="section-head">
+          <h2 id="archive-title">在线解压</h2>
+          <form method="dialog"><button class="secondary" type="submit">关闭</button></form>
+        </header>
+        <p id="archive-name"></p>
+        <p id="archive-status" role="status"></p>
+        <button id="archive-retry" type="button" class="secondary" hidden>重试</button>
+        <ul id="archive-files" class="list"></ul>
+      </dialog>
     </div>
 
     <div id="tracker-settings" hidden>

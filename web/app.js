@@ -8,6 +8,7 @@ let renderedFiles = "";
 let refreshing = false;
 let pendingRefresh = false;
 let videoRequest;
+let archiveRequest;
 let activeTasks = false;
 
 async function api(url, body, timeout = 15000) {
@@ -50,6 +51,7 @@ function taskURL(hash, suffix) {
 
 function closeFiles() {
   find("video-preview").close();
+  find("archive-preview").close();
   selected = null;
   renderedFiles = "";
   find("files").replaceChildren();
@@ -233,6 +235,15 @@ async function renderFiles(task) {
         preview.addEventListener("click", () => openVideo(file, url + "/preview"));
         actions.append(preview);
       }
+      if (file.archive) {
+        const extract = document.createElement("button");
+        extract.type = "button";
+        extract.className = "secondary";
+        extract.textContent = "解压";
+        extract.setAttribute("aria-label", "解压 " + file.name);
+        extract.addEventListener("click", () => openArchive(file, url + "/archive"));
+        actions.append(extract);
+      }
       const link = document.createElement("a");
       link.href = url;
       link.textContent = "下载";
@@ -246,6 +257,57 @@ async function renderFiles(task) {
     }
     list.append(row);
   });
+}
+
+function openArchive(file, url) {
+  const dialog = find("archive-preview");
+  find("archive-name").textContent = file.name;
+  find("archive-files").replaceChildren();
+  if (!dialog.open) dialog.showModal();
+  const request = {};
+  archiveRequest = request;
+  find("archive-retry").onclick = () => openArchive(file, url);
+  void loadArchive(url, request);
+}
+
+async function loadArchive(url, request) {
+  const retry = find("archive-retry");
+  const dialog = find("archive-preview");
+  retry.hidden = true;
+  notice("正在启动解压…", false, "archive-status");
+  try {
+    let result = await api(url, "");
+    while (archiveRequest === request && dialog.open && result.state === "running") {
+      notice("服务器正在解压。关闭此窗口后仍会继续。", false, "archive-status");
+      await new Promise((resolve) => setTimeout(resolve, 1400));
+      if (archiveRequest !== request || !dialog.open) return;
+      result = await api(url);
+    }
+    if (archiveRequest !== request || !dialog.open) return;
+    if (result.state !== "done") throw new Error(result.error || "解压已中断，请重试");
+    const files = result.files || [];
+    const status = files.length ? "解压完成 · " : "解压完成，压缩包内只有目录 · ";
+    notice(status + result.directory, false, "archive-status");
+    const rows = files.map((file) => {
+      const row = document.createElement("li");
+      row.className = "file";
+      const name = document.createElement("span");
+      name.textContent = file.name;
+      const detail = document.createElement("span");
+      detail.textContent = size(file.size);
+      const link = document.createElement("a");
+      link.href = url + "/download?" + new URLSearchParams({ path: file.name });
+      link.textContent = "下载";
+      link.setAttribute("aria-label", "下载 " + file.name);
+      row.append(name, detail, link);
+      return row;
+    });
+    find("archive-files").replaceChildren(...rows);
+  } catch (error) {
+    if (archiveRequest !== request || !dialog.open) return;
+    notice(error.message, true, "archive-status");
+    retry.hidden = false;
+  }
 }
 
 async function refresh() {

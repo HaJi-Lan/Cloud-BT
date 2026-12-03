@@ -141,6 +141,44 @@ select_transmission_engine() {
   mv -fT -- "$engine_binary.new" "$engine_binary"
 }
 
+install_archive_tool() {
+  local tool=/usr/local/lib/cloud-bt/7zz
+  if [[ ! -x $tool ]]; then
+    local packages=(7zip 7zip-rar)
+    if ! apt-get -s install --no-remove --no-install-recommends "${packages[@]}" >/dev/null 2>&1; then
+      packages=(p7zip-full p7zip-rar)
+    fi
+    if apt-get -s install --no-remove --no-install-recommends "${packages[@]}" >/dev/null 2>&1; then
+      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --no-install-recommends "${packages[@]}"
+      return
+    fi
+  fi
+
+  local suffix checksum archive
+  case $(dpkg --print-architecture) in
+    amd64)
+      suffix=x64
+      checksum=2b539cf067b2ad48e1baa5093dbaa8818b73542d1222a0ffde9dc5f2922ea62e
+      ;;
+    arm64)
+      suffix=arm64
+      checksum=edcc408aacce77da5223728f2eceb5e9f6dc713b8a9df934ad21e2a7f7560627
+      ;;
+    *) die '7-Zip 安装支持 amd64 和 arm64。' ;;
+  esac
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --no-install-recommends xz-utils
+  archive="$temp_dir/7z2606-linux-$suffix.tar.xz"
+  curl -fLsS --retry 3 --connect-timeout 15 --max-time 120 \
+    "https://github.com/ip7z/7zip/releases/download/26.06/${archive##*/}" -o "$archive"
+  printf '%s  %s\n' "$checksum" "$archive" | sha256sum --check --status ||
+    die '7-Zip 安装包 SHA-256 校验失败。'
+  tar -xJf "$archive" -C "$temp_dir" 7zz
+  "$temp_dir/7zz" i >/dev/null
+  install -d -m 0755 "${tool%/*}"
+  install -m 0755 "$temp_dir/7zz" "$tool.new"
+  mv -fT -- "$tool.new" "$tool"
+}
+
 escape_double_quotes() {
   local value=$1
   value=${value//\\/\\\\}
@@ -525,6 +563,7 @@ install_cloud_bt() {
     cp -- "$panel_binary" "$temp_dir/cloud-bt.previous"
   fi
   select_transmission_engine
+  install_archive_tool
   prepare_panel_build
 
   if ! id cloud-bt >/dev/null 2>&1; then
@@ -624,7 +663,7 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-ReadWritePaths=$state/panel
+ReadWritePaths=$state/panel $service_download_dir/解压
 
 [Install]
 WantedBy=multi-user.target
@@ -667,6 +706,10 @@ EOF
     install -d -m 0750 -o cloud-bt -g cloud-bt "$download_dir"
     install -d -m 0755 -o root -g root "$service_download_dir"
   fi
+
+  [[ ! -L $download_dir/解压 && ( ! -e $download_dir/解压 || -d $download_dir/解压 ) ]] ||
+    die "$download_dir/解压 必须是普通目录。"
+  install -d -m 0750 -o cloud-bt -g cloud-bt "$download_dir/解压"
 
   install -d -m 0755 /usr/local/bin
   local engine_action=start

@@ -51,6 +51,11 @@ type app struct {
 	ffmpeg       string
 	ffprobe      string
 	videoSlots   chan struct{}
+	archiveTool  string
+	archiveMu    sync.Mutex
+	archiveJob   archiveJob
+	archiveWG    sync.WaitGroup
+	archiveCtx   context.Context
 }
 
 type torrent struct {
@@ -71,6 +76,7 @@ type torrentFile struct {
 	BytesCompleted int64  `json:"bytesCompleted"`
 	Preview        bool   `json:"preview,omitempty"`
 	DirectPreview  bool   `json:"directPreview,omitempty"`
+	Archive        bool   `json:"archive,omitempty"`
 }
 
 func main() {
@@ -113,6 +119,7 @@ func run() error {
 		return err
 	}
 	defer root.Close()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	service := &app{
 		rpc:          newTransmission("http://127.0.0.1:"+rpcPort+"/transmission/rpc", rpcPassword),
 		downloadDir:  filepath.Clean(dir),
@@ -125,9 +132,13 @@ func run() error {
 		ffmpeg:       findMediaTool("ffmpeg"),
 		ffprobe:      findMediaTool("ffprobe"),
 		videoSlots:   make(chan struct{}, 2),
+		archiveTool:  findArchiveTool(),
+		archiveCtx:   ctx,
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	defer func() {
+		stop()
+		service.archiveWG.Wait()
+	}()
 	server := &http.Server{
 		Addr:              "127.0.0.1:" + webPort,
 		Handler:           service.routes(),
@@ -181,6 +192,9 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("GET /api/tasks/{hash}/files", a.listFiles)
 	mux.HandleFunc("GET /api/tasks/{hash}/files/{index}", a.downloadFile)
 	mux.HandleFunc("GET /api/tasks/{hash}/files/{index}/preview", a.previewFile)
+	mux.HandleFunc("GET /api/tasks/{hash}/files/{index}/archive", a.archiveFile)
+	mux.HandleFunc("POST /api/tasks/{hash}/files/{index}/archive", a.archiveFile)
+	mux.HandleFunc("GET /api/tasks/{hash}/files/{index}/archive/download", a.downloadArchiveFile)
 	mux.HandleFunc("GET /api/trackers", a.listTrackers)
 	mux.HandleFunc("POST /api/trackers", a.saveTrackers)
 	mux.HandleFunc("POST /api/trackers/subscriptions", a.addTrackerFeed)
@@ -390,6 +404,7 @@ func (a *app) listFiles(w http.ResponseWriter, r *http.Request) {
 			format, supported := videoFormats[strings.ToLower(path.Ext(item.Name))]
 			item.Preview = supported && item.Length > 0 && item.BytesCompleted == item.Length
 			item.DirectPreview = item.Preview && format.contentType != ""
+			item.Archive = archiveExtension(item.Name) && item.Length > 0 && item.BytesCompleted == item.Length
 		}
 		writeJSON(w, http.StatusOK, task.Files)
 	}
@@ -401,7 +416,10 @@ func (a *app) downloadFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer file.Close()
-	name = path.Base(name)
+	serveAttachment(w, r, file, info, path.Base(name))
+}
+
+func serveAttachment(w http.ResponseWriter, r *http.Request, file *os.File, info os.FileInfo, name string) {
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
 	http.ServeContent(w, r, name, info.ModTime(), file)
