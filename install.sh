@@ -493,7 +493,7 @@ install_cloud_bt() {
   shift
   local web_port=${1-} domain=${2-} previous_domain updating=false
   local engine_binary caddy_installed rpc_password web_username web_password show_password=false
-  local packages=(ca-certificates curl ffmpeg openssl)
+  local packages=(ca-certificates curl ffmpeg jq openssl)
   if [[ $mode == update ]]; then
     updating=true
     [[ -x $panel_binary && -f $unit_dir/cloud-bt.service && -f $unit_dir/cloud-bt-engine.service ]] ||
@@ -587,6 +587,7 @@ install_cloud_bt() {
 {
   "download-dir": "$service_download_dir",
   "incomplete-dir-enabled": false,
+  "preallocation": 2,
   "peer-port": $peer_port,
   "peer-port-random-on-start": false,
   "port-forwarding-enabled": false,
@@ -628,7 +629,7 @@ RequiresMountsFor=$service_download_dir
 User=cloud-bt
 Group=cloud-bt
 UMask=0077
-ExecStart=$engine_binary --foreground --config-dir $state/transmission
+ExecStart=$engine_binary --foreground --no-incomplete-dir --config-dir $state/transmission
 Restart=on-failure
 RestartSec=2s
 TimeoutStopSec=60s
@@ -728,6 +729,13 @@ EOF
   systemctl enable cloud-bt-engine.service cloud-bt.service
 
   write_panel_auth
+  if ! jq -e '.preallocation == 2' "$state/transmission/settings.json" >/dev/null; then
+    if systemctl is-active --quiet cloud-bt-engine.service; then
+      systemctl stop cloud-bt-engine.service
+    fi
+    jq '.preallocation = 2' "$state/transmission/settings.json" > "$temp_dir/settings-preallocation.json"
+    install -m 0600 -o cloud-bt -g cloud-bt "$temp_dir/settings-preallocation.json" "$state/transmission/settings.json"
+  fi
   if ! systemctl "$engine_action" cloud-bt-engine.service ||
     ! deploy_panel_binary "$temp_dir/cloud-bt" ||
     ! systemctl restart cloud-bt.service || ! wait_for_panel "$web_port"; then

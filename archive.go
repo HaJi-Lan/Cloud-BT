@@ -31,6 +31,8 @@ type archiveJob struct {
 	destination string
 	running     bool
 	message     string
+	cancel      context.CancelFunc
+	done        chan struct{}
 }
 
 type archiveResult struct {
@@ -41,8 +43,11 @@ type archiveResult struct {
 }
 
 type extractedFile struct {
-	Name string `json:"name"`
-	Size int64  `json:"size"`
+	Name          string `json:"name"`
+	Size          int64  `json:"size"`
+	Directory     bool   `json:"directory,omitempty"`
+	Preview       bool   `json:"preview,omitempty"`
+	DirectPreview bool   `json:"directPreview,omitempty"`
 }
 
 func findArchiveTool() string {
@@ -62,17 +67,24 @@ func archiveExtension(name string) bool {
 	return extension == ".zip" || extension == ".rar"
 }
 
-func archiveDestination(r *http.Request, name string) string {
-	index, _ := strconv.Atoi(r.PathValue("index"))
+func archiveDestination(hash string, index int, name string) string {
 	base := path.Base(name)
 	stem := strings.TrimSuffix(base, path.Ext(base))
 	if stem == "" || stem == "." || stem == ".." {
 		stem = "archive"
 	}
-	return filepath.Join(archiveFolder, strings.ToLower(r.PathValue("hash")), strconv.Itoa(index), stem)
+	return filepath.Join(taskArchiveDirectory(hash), strconv.Itoa(index), stem)
+}
+
+func taskArchiveDirectory(hash string) string {
+	return filepath.Join(archiveFolder, strings.ToLower(hash))
 }
 
 func (a *app) archiveFile(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost {
+		a.taskDataMu.Lock()
+		defer a.taskDataMu.Unlock()
+	}
 	file, info, name := a.openCompletedFile(w, r)
 	if file == nil {
 		return
@@ -86,7 +98,8 @@ func (a *app) archiveFile(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusUnsupportedMediaType, "请选择已下载完成的 ZIP 或 RAR 文件")
 		return
 	}
-	destination := archiveDestination(r, name)
+	index, _ := strconv.Atoi(r.PathValue("index"))
+	destination := archiveDestination(r.PathValue("hash"), index, name)
 	a.archiveMu.Lock()
 	job := a.archiveJob
 	if job.running && job.destination == destination {
@@ -135,9 +148,11 @@ func (a *app) archiveFile(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusServiceUnavailable, "服务正在停止")
 		return
 	}
-	a.archiveJob = archiveJob{destination: destination, running: true}
+	ctx, cancel := context.WithTimeout(a.archiveCtx, 2*time.Hour)
+	job = archiveJob{destination: destination, running: true, cancel: cancel, done: make(chan struct{})}
+	a.archiveJob = job
 	a.archiveWG.Add(1)
-	go a.runArchiveJob(file, name, destination)
+	go a.runArchiveJob(ctx, file, name, job)
 	file = nil
 	a.archiveMu.Unlock()
 	writeJSON(w, http.StatusAccepted, archiveResult{State: "running"})
@@ -146,73 +161,99 @@ func (a *app) archiveFile(w http.ResponseWriter, r *http.Request) {
 func listExtractedFiles(root *os.Root) ([]extractedFile, error) {
 	files := []extractedFile{}
 	err := fs.WalkDir(root.FS(), ".", func(name string, entry fs.DirEntry, err error) error {
-		if err != nil || entry.IsDir() || !entry.Type().IsRegular() {
+		if err != nil || name == "." || (!entry.IsDir() && !entry.Type().IsRegular()) {
 			return err
 		}
 		if len(files) >= maxArchiveItems {
 			return errors.New("too many extracted files")
 		}
+		if entry.IsDir() {
+			files = append(files, extractedFile{Name: name, Directory: true})
+			return nil
+		}
 		info, err := entry.Info()
 		if err != nil {
 			return err
 		}
-		files = append(files, extractedFile{Name: name, Size: info.Size()})
+		preview, direct := videoPreviewOptions(name, info.Size())
+		files = append(files, extractedFile{Name: name, Size: info.Size(), Preview: preview, DirectPreview: direct})
 		return nil
 	})
 	return files, err
 }
 
 func (a *app) downloadArchiveFile(w http.ResponseWriter, r *http.Request) {
+	file, info, name := a.openExtractedFile(w, r)
+	if file == nil {
+		return
+	}
+	defer file.Close()
+	serveAttachment(w, r, file, info, path.Base(name))
+}
+
+func (a *app) previewArchiveFile(w http.ResponseWriter, r *http.Request) {
+	file, info, name := a.openExtractedFile(w, r)
+	if file == nil {
+		return
+	}
+	defer file.Close()
+	a.serveVideo(w, r, file, info, name)
+}
+
+func (a *app) openExtractedFile(w http.ResponseWriter, r *http.Request) (*os.File, os.FileInfo, string) {
 	archive, _, name := a.openCompletedFile(w, r)
 	if archive == nil {
-		return
+		return nil, nil, ""
 	}
 	archive.Close()
 	member := r.URL.Query().Get("path")
 	localName, err := filepath.Localize(member)
 	if err != nil || localName == "." || !archiveExtension(name) {
 		apiError(w, http.StatusBadRequest, "无效的解压文件路径")
-		return
+		return nil, nil, ""
 	}
-	result, err := a.downloadRoot.OpenRoot(archiveDestination(r, name))
+	index, _ := strconv.Atoi(r.PathValue("index"))
+	result, err := a.downloadRoot.OpenRoot(archiveDestination(r.PathValue("hash"), index, name))
 	if err != nil {
 		apiError(w, http.StatusNotFound, "解压结果不存在")
-		return
+		return nil, nil, ""
 	}
 	defer result.Close()
 	info, err := result.Lstat(localName)
 	if err != nil || !info.Mode().IsRegular() {
 		apiError(w, http.StatusNotFound, "解压文件不存在")
-		return
+		return nil, nil, ""
 	}
 	file, err := result.Open(localName)
 	if err != nil {
 		apiError(w, http.StatusNotFound, "解压文件不存在")
-		return
+		return nil, nil, ""
 	}
-	defer file.Close()
 	info, err = file.Stat()
 	if err != nil || !info.Mode().IsRegular() {
+		file.Close()
 		apiError(w, http.StatusNotFound, "解压文件不存在")
-		return
+		return nil, nil, ""
 	}
-	serveAttachment(w, r, file, info, path.Base(member))
+	return file, info, member
 }
 
-func (a *app) runArchiveJob(file *os.File, name, destination string) {
+func (a *app) runArchiveJob(ctx context.Context, file *os.File, name string, job archiveJob) {
 	defer a.archiveWG.Done()
-	defer file.Close()
-	ctx, cancel := context.WithTimeout(a.archiveCtx, 2*time.Hour)
-	defer cancel()
-	err := a.extractArchive(ctx, file, name, destination)
+	defer job.cancel()
+	err := a.extractArchive(ctx, file, name, job.destination)
+	file.Close()
 	a.archiveMu.Lock()
-	defer a.archiveMu.Unlock()
 	a.archiveJob.running = false
 	if err != nil {
 		a.archiveJob.message = err.Error()
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			a.archiveJob.message = "解压超时"
 		}
+	}
+	close(job.done)
+	a.archiveMu.Unlock()
+	if err != nil && !errors.Is(ctx.Err(), context.Canceled) {
 		log.Printf("Extract archive: %v", err)
 	}
 }
@@ -249,7 +290,9 @@ func (a *app) extractArchive(ctx context.Context, file *os.File, name, destinati
 		if err != nil {
 			return errors.New("无法创建压缩包副本")
 		}
+		stopCopy := context.AfterFunc(ctx, func() { file.Close() })
 		_, copyErr := io.Copy(copyFile, file)
+		stopCopy()
 		if err := errors.Join(copyErr, copyFile.Close()); err != nil {
 			return errors.New("无法读取压缩包")
 		}
@@ -267,17 +310,21 @@ func (a *app) extractArchive(ctx context.Context, file *os.File, name, destinati
 	if err != nil {
 		return err
 	}
-	disk, err := downloadDiskSpace(a.downloadDir)
-	if err != nil {
-		return errors.New("无法获取解压所需的磁盘空间")
-	}
-	available := disk.Available
+	var needed uint64
 	for _, member := range members {
-		if uint64(member.size) > available {
+		if uint64(member.size) > ^uint64(0)-needed {
 			return errors.New("磁盘空间不足，无法解压")
 		}
-		available -= uint64(member.size)
+		needed += uint64(member.size)
 	}
+	if err := a.reserveArchiveSpace(ctx, needed); err != nil {
+		return err
+	}
+	defer func() {
+		a.diskMu.Lock()
+		a.archiveSpace = 0
+		a.diskMu.Unlock()
+	}()
 
 	parent := filepath.Dir(destination)
 	if err := a.downloadRoot.MkdirAll(parent, 0750); err != nil {
@@ -293,7 +340,7 @@ func (a *app) extractArchive(ctx context.Context, file *os.File, name, destinati
 		return errors.New("无法打开解压临时目录")
 	}
 	// 7-Zip only writes to stdout. Go validates the destination of each file.
-	extractErr := writeArchiveMembers(output, members, command)
+	extractErr := writeArchiveMembers(ctx, output, members, command)
 	closeErr := output.Close()
 	if extractErr != nil {
 		return extractErr
@@ -376,8 +423,11 @@ func parseArchiveMembers(list string) ([]archiveMember, error) {
 	return members, nil
 }
 
-func writeArchiveMembers(root *os.Root, members []archiveMember, command func(...string) *exec.Cmd) error {
+func writeArchiveMembers(ctx context.Context, root *os.Root, members []archiveMember, command func(...string) *exec.Cmd) error {
 	for _, member := range members {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if member.directory {
 			if err := root.MkdirAll(member.local, 0750); err != nil {
 				return errors.New("无法创建解压子目录")

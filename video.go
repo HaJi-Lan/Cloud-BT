@@ -59,6 +59,16 @@ func (a *app) previewFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer file.Close()
+	a.serveVideo(w, r, file, info, name)
+}
+
+func videoPreviewOptions(name string, size int64) (preview bool, direct bool) {
+	format, supported := videoFormats[strings.ToLower(path.Ext(name))]
+	preview = supported && size > 0
+	return preview, preview && format.contentType != ""
+}
+
+func (a *app) serveVideo(w http.ResponseWriter, r *http.Request, file *os.File, info os.FileInfo, name string) {
 	format, supported := videoFormats[strings.ToLower(path.Ext(name))]
 	if !supported || info.Size() == 0 {
 		apiError(w, http.StatusUnsupportedMediaType, "此文件不支持视频预览")

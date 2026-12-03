@@ -21,6 +21,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -52,6 +53,10 @@ type app struct {
 	ffprobe      string
 	videoSlots   chan struct{}
 	archiveTool  string
+	taskDataMu   sync.Mutex
+	diskMu       sync.Mutex
+	archiveSpace uint64
+	metadataPath string
 	archiveMu    sync.Mutex
 	archiveJob   archiveJob
 	archiveWG    sync.WaitGroup
@@ -67,6 +72,7 @@ type torrent struct {
 	Size         int64   `json:"totalSize"`
 	RateDownload int64   `json:"rateDownload"`
 	RateUpload   int64   `json:"rateUpload"`
+	DiskState    string  `json:"diskState,omitempty"`
 	Error        string  `json:"errorString"`
 }
 
@@ -77,6 +83,7 @@ type torrentFile struct {
 	Preview        bool   `json:"preview,omitempty"`
 	DirectPreview  bool   `json:"directPreview,omitempty"`
 	Archive        bool   `json:"archive,omitempty"`
+	ArchiveState   string `json:"archiveState,omitempty"`
 }
 
 func main() {
@@ -135,6 +142,7 @@ func run() error {
 		archiveTool:  findArchiveTool(),
 		archiveCtx:   ctx,
 	}
+	service.metadataPath = filepath.Join(filepath.Dir(service.trackerFile), "magnet-metadata")
 	defer func() {
 		stop()
 		service.archiveWG.Wait()
@@ -155,6 +163,7 @@ func run() error {
 	go service.restoreSettings(ctx)
 	go service.rotatePeerPortDaily(ctx)
 	go service.refreshTrackerFeedsDaily(ctx)
+	go service.startReadyMagnets(ctx)
 	result := make(chan error, 1)
 	go func() { result <- server.Serve(listener) }()
 	log.Printf("Cloud BT listening on %s", listener.Addr())
@@ -195,6 +204,7 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("GET /api/tasks/{hash}/files/{index}/archive", a.archiveFile)
 	mux.HandleFunc("POST /api/tasks/{hash}/files/{index}/archive", a.archiveFile)
 	mux.HandleFunc("GET /api/tasks/{hash}/files/{index}/archive/download", a.downloadArchiveFile)
+	mux.HandleFunc("GET /api/tasks/{hash}/files/{index}/archive/preview", a.previewArchiveFile)
 	mux.HandleFunc("GET /api/trackers", a.listTrackers)
 	mux.HandleFunc("POST /api/trackers", a.saveTrackers)
 	mux.HandleFunc("POST /api/trackers/subscriptions", a.addTrackerFeed)
@@ -238,16 +248,35 @@ func webAsset(name, contentType string) http.HandlerFunc {
 func (a *app) listTasks(w http.ResponseWriter, r *http.Request) {
 	args := map[string]any{"fields": []string{
 		"hashString", "name", "status", "percentDone", "metadataPercentComplete",
-		"totalSize", "rateDownload", "rateUpload", "errorString",
+		"totalSize", "rateDownload", "rateUpload", "errorString", "downloadDir", "labels",
 	}}
 	var result struct {
-		Torrents []torrent `json:"torrents"`
+		Torrents []struct {
+			torrent
+			Directory string   `json:"downloadDir"`
+			Labels    []string `json:"labels"`
+		} `json:"torrents"`
 	}
 	if err := a.rpc.call(r.Context(), "torrent-get", args, &result); err != nil {
 		reportRPCError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, result.Torrents)
+	tasks := make([]torrent, 0, len(result.Torrents))
+	for _, entry := range result.Torrents {
+		if entry.Directory == a.metadataPath {
+			entry.Error = ""
+			switch {
+			case slices.Contains(entry.Labels, metadataPaused):
+				entry.DiskState = "已暂停"
+			case entry.Metadata < 1:
+				entry.DiskState = "正在获取种子信息"
+			default:
+				entry.DiskState = "等待磁盘空间"
+			}
+		}
+		tasks = append(tasks, entry.torrent)
+	}
+	writeJSON(w, http.StatusOK, tasks)
 }
 
 func validMagnet(link string) bool {
@@ -280,7 +309,7 @@ func (a *app) addMagnet(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusBadRequest, "请输入有效的磁力链接")
 		return
 	}
-	a.add(w, r, map[string]any{"filename": link})
+	a.add(w, r, map[string]any{"filename": link}, true)
 }
 
 func (a *app) addTorrent(w http.ResponseWriter, r *http.Request) {
@@ -292,7 +321,7 @@ func (a *app) addTorrent(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusBadRequest, "请选择有效的 .torrent 文件")
 		return
 	}
-	a.add(w, r, map[string]any{"metainfo": base64.StdEncoding.EncodeToString(data)})
+	a.add(w, r, map[string]any{"metainfo": base64.StdEncoding.EncodeToString(data)}, false)
 }
 
 func readBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, bool) {
@@ -309,14 +338,24 @@ func readBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, bool
 	return nil, false
 }
 
-func (a *app) add(w http.ResponseWriter, r *http.Request, args map[string]any) {
+func (a *app) add(w http.ResponseWriter, r *http.Request, args map[string]any, magnet bool) {
+	a.taskDataMu.Lock()
+	defer a.taskDataMu.Unlock()
+	ctx := r.Context()
 	args["download-dir"] = a.downloadDir
-	args["paused"] = false
+	args["paused"] = !magnet
+	if magnet {
+		if err := a.prepareMetadataPath(ctx); err != nil {
+			reportDownloadError(w, err)
+			return
+		}
+		args["download-dir"] = a.metadataPath
+	}
 	var result struct {
 		Added     *torrent `json:"torrent-added"`
 		Duplicate *torrent `json:"torrent-duplicate"`
 	}
-	if err := a.rpc.call(r.Context(), "torrent-add", args, &result); err != nil {
+	if err := a.rpc.call(ctx, "torrent-add", args, &result); err != nil {
 		reportRPCError(w, err)
 		return
 	}
@@ -328,6 +367,16 @@ func (a *app) add(w http.ResponseWriter, r *http.Request, args map[string]any) {
 		apiError(w, http.StatusBadGateway, "下载引擎未返回新任务")
 		return
 	}
+	if !magnet {
+		if err := a.setDownloadRunning(ctx, result.Added.Hash, true); err != nil {
+			if errors.Is(err, errDiskFull) {
+				apiError(w, http.StatusInsufficientStorage, "任务已添加并暂停。请释放下载盘空间后点击「继续」")
+				return
+			}
+			reportDownloadError(w, err)
+			return
+		}
+	}
 	writeJSON(w, http.StatusCreated, result.Added)
 }
 
@@ -337,21 +386,51 @@ func (a *app) taskAction(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusBadRequest, "无效的任务编号")
 		return
 	}
-	args := map[string]any{"ids": []string{hash}}
-	var method string
 	switch r.PathValue("action") {
-	case "pause":
-		method = "torrent-stop"
-	case "resume":
-		method = "torrent-start"
+	case "pause", "resume":
+		a.taskDataMu.Lock()
+		err := a.setDownloadRunning(r.Context(), hash, r.PathValue("action") == "resume")
+		a.taskDataMu.Unlock()
+		if err != nil {
+			reportDownloadError(w, err)
+			return
+		}
 	case "remove":
-		method = "torrent-remove"
-		args["delete-local-data"] = false
+		a.removeTask(w, r, hash)
+		return
 	default:
 		apiError(w, http.StatusNotFound, "未知操作")
 		return
 	}
-	if err := a.rpc.call(r.Context(), method, args, nil); err != nil {
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *app) removeTask(w http.ResponseWriter, r *http.Request, hash string) {
+	a.taskDataMu.Lock()
+	defer a.taskDataMu.Unlock()
+	if r.Context().Err() != nil {
+		return
+	}
+	directory := taskArchiveDirectory(hash)
+	a.archiveMu.Lock()
+	job := a.archiveJob
+	a.archiveMu.Unlock()
+	if job.running && strings.HasPrefix(job.destination, directory+string(filepath.Separator)) {
+		job.cancel()
+		<-job.done
+	}
+	if err := a.downloadRoot.RemoveAll(directory); err != nil {
+		log.Printf("Delete extracted files for %s: %v", hash, err)
+		apiError(w, http.StatusInternalServerError, "无法删除解压文件，请重试")
+		return
+	}
+	a.archiveMu.Lock()
+	if strings.HasPrefix(a.archiveJob.destination, directory+string(filepath.Separator)) {
+		a.archiveJob = archiveJob{}
+	}
+	a.archiveMu.Unlock()
+	args := map[string]any{"ids": []string{hash}, "delete-local-data": true}
+	if err := a.rpc.call(context.WithoutCancel(r.Context()), "torrent-remove", args, nil); err != nil {
 		reportRPCError(w, err)
 		return
 	}
@@ -399,12 +478,24 @@ func (a *app) getTaskFiles(w http.ResponseWriter, r *http.Request) (taskFiles, b
 func (a *app) listFiles(w http.ResponseWriter, r *http.Request) {
 	task, ok := a.getTaskFiles(w, r)
 	if ok {
+		a.archiveMu.Lock()
+		job := a.archiveJob
+		a.archiveMu.Unlock()
 		for index := range task.Files {
 			item := &task.Files[index]
-			format, supported := videoFormats[strings.ToLower(path.Ext(item.Name))]
-			item.Preview = supported && item.Length > 0 && item.BytesCompleted == item.Length
-			item.DirectPreview = item.Preview && format.contentType != ""
-			item.Archive = archiveExtension(item.Name) && item.Length > 0 && item.BytesCompleted == item.Length
+			if item.Length <= 0 || item.BytesCompleted != item.Length {
+				continue
+			}
+			item.Preview, item.DirectPreview = videoPreviewOptions(item.Name, item.Length)
+			item.Archive = archiveExtension(item.Name)
+			if item.Archive && task.Metadata >= 1 && filepath.Clean(task.Directory) == a.downloadDir {
+				destination := archiveDestination(r.PathValue("hash"), index, item.Name)
+				if job.running && job.destination == destination {
+					item.ArchiveState = "running"
+				} else if info, err := a.downloadRoot.Lstat(destination); err == nil && info.IsDir() {
+					item.ArchiveState = "done"
+				}
+			}
 		}
 		writeJSON(w, http.StatusOK, task.Files)
 	}
