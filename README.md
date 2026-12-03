@@ -9,44 +9,17 @@
 curl -fsSLo /root/cloud-bt-install.sh https://raw.githubusercontent.com/HaJi-Lan/Cloud-BT/main/install.sh && bash /root/cloud-bt-install.sh install
 ```
 
-脚本会直接进入安装流程并下载完整源码。看到 HTTPS 提示时，输入已解析到服务器的域名，或直接回车使用 SSH 隧道。
 
-安装后可运行 `bash /root/cloud-bt-install.sh` 打开管理菜单。若服务器上已有完整源码，在源码目录运行 `bash install.sh` 也可打开菜单。
-
-菜单提供「安装脚本」「卸载脚本」「重启脚本」「仅升级网页面板」「更新全部组件」「修改面板账号和密码」六个选项。
-
-- 安装时，可输入已解析到服务器的完整域名，例如 `bt.example.com`。脚本先执行 `apt-get update` 和 `apt-get upgrade`，随后通过 APT 安装 FFmpeg 和 HTTPS 所需的 Caddy，并从 Go 官方站点获取经 SHA-256 校验的编译器。
-- 卸载会停止服务并移除程序。下载文件、任务、设置和证书会保留下来，可在重新安装时继续使用。
-- 重启会重启下载引擎、面板以及已配置的 HTTPS 服务。
-- 仅升级网页面板时，在更新后的源码目录运行 `bash install.sh upgrade`。脚本复用已校验的 Go 工具链，只重启面板，Transmission 会继续下载。启动检查失败时会尝试恢复上一版本。
-
-默认的面板内部端口是 `8080`。自动化安装可指定内部端口和域名。
-
-```bash
-bash install.sh install 8080 bt.example.com
-```
-
-## 更新全部组件
-
-在 root 终端运行 `bash /root/cloud-bt-install.sh update`，也可以打开管理菜单选择 `5`。如果服务器上的旧脚本没有选项 `5`，第一次更新请运行这一行。
-
-```bash
-curl -fsSLo /root/cloud-bt-install.sh https://raw.githubusercontent.com/HaJi-Lan/Cloud-BT/main/install.sh && bash /root/cloud-bt-install.sh update
-```
-
-更新会从 GitHub 获取新版管理脚本和源码，使用该版本指定的 Go 工具链重新构建网页面板，执行 `apt-get update` 和 `apt-get upgrade`，并更新 FFmpeg、OpenSSL、curl、CA 证书及启用 HTTPS 时使用的 Caddy。下载任务、文件、面板设置、域名和 ACME 数据会继续使用。服务会短暂重启，面板启动检查失败时会尝试恢复旧版面板。
-
-安装和更新都会检测 APT 的 Transmission 候选版本。候选版本达到 4.0 时使用系统软件包。候选版本低于 4.0 或缺失时，脚本会校验并编译 Transmission 官方 4.1.4 源码，安装到 `/opt/cloud-bt/` 下的独立目录。两种方式都沿用 Cloud BT 的任务和配置目录。
 
 ## 打开面板
 
+运行 `bash install.sh` 打开管理菜单。
+
 ### 使用 HTTPS 域名
 
-安装前将域名的 A 或 AAAA 记录指向服务器，并确保 Caddy 可使用公网 TCP 80、443 端口。Caddy 通过 ACME 向 Let's Encrypt 申请和自动续期证书，HTTP 会跳转到 HTTPS。站点使用 TLS 1.3，支持 HTTP/2（h2）。通过域名访问面板、下载文件和预览视频时都可断开 SSH。
+安装前将域名的 A 或 AAAA 记录指向服务器，并确保 Caddy 可使用公网 TCP 80、443 端口。Caddy 通过 ACME 向 Let's Encrypt 申请和自动续期证书，HTTP 会跳转到 HTTPS。站点使用 TLS 1.3，支持 HTTP/2（h2）
 
-ACME 证书、私钥和账户数据保存在 `/root/Cloud-BT-ACME`，卸载后仍会保留。已有 HTTPS 部署重新运行一键安装命令时，会将 `/var/lib/cloud-bt-https` 的旧数据迁移过去，并保留旧目录作为备份。
-
-浏览器仍可能按文件类型或安全检测结果提示风险。
+ACME 证书、私钥和账户数据保存在 `/root/Cloud-BT-ACME`，卸载后仍会保留。
 
 ### 使用 SSH 隧道
 
@@ -65,7 +38,7 @@ ssh -N -o ExitOnForwardFailure=yes -L 8080:127.0.0.1:8080 你的SSH用户@服务
 已安装的用户可在 root 终端选择菜单第 6 项，也可以直接运行以下命令。
 
 ```bash
-bash /root/cloud-bt-install.sh credentials
+bash cloud-bt-install.sh credentials
 ```
 
 修改时，留空的项目会继续使用当前值。修改生效后用新的登录信息打开网页。旧版安装可先更新全部组件，再修改账号和密码。
