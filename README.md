@@ -13,7 +13,7 @@ curl -fsSLo /root/cloud-bt-install.sh https://raw.githubusercontent.com/HaJi-Lan
 
 安装后可运行 `bash /root/cloud-bt-install.sh` 打开管理菜单。若服务器上已有完整源码，在源码目录运行 `bash install.sh` 也可打开菜单。
 
-菜单提供「安装脚本」「卸载脚本」「重启脚本」「仅升级网页面板」四个选项。
+菜单提供「安装脚本」「卸载脚本」「重启脚本」「仅升级网页面板」「更新全部组件」五个选项。
 
 - 安装时，可输入已解析到服务器的完整域名，例如 `bt.example.com`。安装通过 APT 获取 Transmission、FFmpeg 和 HTTPS 所需的 Caddy，并从 Go 官方站点获取经 SHA-256 校验的编译器。
 - 卸载会停止服务并移除程序。下载文件、任务、设置和证书会保留下来，可在重新安装时继续使用。
@@ -25,6 +25,18 @@ curl -fsSLo /root/cloud-bt-install.sh https://raw.githubusercontent.com/HaJi-Lan
 ```bash
 bash install.sh install 8080 bt.example.com
 ```
+
+## 更新全部组件
+
+在 root 终端运行 `bash /root/cloud-bt-install.sh update`，也可以打开管理菜单选择 `5`。如果服务器上的旧脚本没有选项 `5`，第一次更新请运行这一行。
+
+```bash
+curl -fsSLo /root/cloud-bt-install.sh https://raw.githubusercontent.com/HaJi-Lan/Cloud-BT/main/install.sh && bash /root/cloud-bt-install.sh update
+```
+
+更新会从 GitHub 获取新版管理脚本和源码，使用该版本指定的 Go 工具链重新构建网页面板，并通过服务器已配置的 APT 软件源更新 Transmission、FFmpeg、OpenSSL、curl、CA 证书及启用 HTTPS 时使用的 Caddy。下载任务、文件、面板设置、域名和 ACME 数据会继续使用。服务会短暂重启，面板启动检查失败时会尝试恢复旧版面板。
+
+Transmission 的可升级版本由当前 APT 软件源决定。若软件源仍只提供 3.x，全局 Tracker 仍需 Transmission 4.0 或更新版本。
 
 ## 打开面板
 
