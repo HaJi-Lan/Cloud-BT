@@ -4,24 +4,13 @@
 
 ## 一键安装
 
-在使用 systemd 的 Debian 或 Ubuntu 服务器上，将下面整段命令粘贴到 Bash 中运行。支持 amd64 和 arm64。服务器需要有 `curl` 和 `tar`，普通用户需要能使用 `sudo`。
+在使用 systemd 的 Debian 或 Ubuntu 服务器上，以 root 用户运行。支持 amd64 和 arm64。
 
 ```bash
-(
-  set -e
-  cloudbt_src=$(mktemp -d /tmp/cloud-bt-src.XXXXXX)
-  trap 'rm -rf -- "$cloudbt_src"' EXIT
-  curl -fsSL https://codeload.github.com/HaJi-Lan/Cloud-BT/tar.gz/refs/heads/main -o "$cloudbt_src/source.tar.gz"
-  tar -xzf "$cloudbt_src/source.tar.gz" -C "$cloudbt_src" --strip-components=1
-  if (( EUID == 0 )); then
-    bash "$cloudbt_src/install.sh"
-  else
-    sudo bash "$cloudbt_src/install.sh"
-  fi
-)
+installer=$(curl -fsSL https://raw.githubusercontent.com/HaJi-Lan/Cloud-BT/main/install.sh) && bash -c "$installer"
 ```
 
-选择 `1` 安装，再输入已解析到服务器的域名以启用 HTTPS，或者直接回车使用 SSH 隧道。若服务器上已有完整源码，在源码目录运行 `sudo bash install.sh` 即可打开同一菜单。
+选择 `1` 安装。脚本会自动下载完整源码，再提示你输入已解析到服务器的域名以启用 HTTPS。直接回车可使用 SSH 隧道。若服务器上已有完整源码，在源码目录运行 `bash install.sh` 也可打开同一菜单。
 
 脚本提供「安装脚本」「卸载脚本」「重启脚本」「仅升级网页面板」四个选项。
 

@@ -23,9 +23,24 @@ mount_unit=$(systemd-escape --path --suffix=mount "$service_download_dir")
 panel_binary=/usr/local/bin/cloud-bt
 
 find_source_dir() {
-  source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-  [[ -f $source_dir/go.mod && -f $source_dir/main.go && -f $source_dir/web/index.html ]] ||
-    die '请将整个项目目录上传到服务器，再运行 install.sh。'
+  temp_dir=$(mktemp -d)
+  trap 'rm -rf -- "$temp_dir"' EXIT
+
+  source_dir=
+  if [[ -f ${BASH_SOURCE[0]-} ]]; then
+    source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+  fi
+  if [[ -z $source_dir || ! -f $source_dir/go.mod || ! -f $source_dir/main.go || ! -f $source_dir/web/index.html ]]; then
+    command -v curl >/dev/null || die '需要 curl 才能下载 Cloud BT 源码。'
+    printf '正在下载 Cloud BT 源码。\n'
+    curl -fLsS --retry 3 --connect-timeout 15 --max-time 180 \
+      https://codeload.github.com/HaJi-Lan/Cloud-BT/tar.gz/refs/heads/main -o "$temp_dir/source.tar.gz"
+    source_dir=$temp_dir/source
+    mkdir -- "$source_dir"
+    tar -xzf "$temp_dir/source.tar.gz" -C "$source_dir" --strip-components=1
+    [[ -f $source_dir/go.mod && -f $source_dir/main.go && -f $source_dir/web/index.html ]] ||
+      die '下载的 Cloud BT 源码不完整。'
+  fi
   case $source_dir/ in
     "$download_dir/"*) die "请将安装源码移到 $download_dir 之外，该目录用于存放下载文件。" ;;
   esac
@@ -45,8 +60,6 @@ prepare_panel_build() {
     *) die '安装脚本支持 amd64 和 arm64。' ;;
   esac
   umask 077
-  temp_dir=$(mktemp -d)
-  trap 'rm -rf -- "$temp_dir"' EXIT
   install -d -m 0700 "$cache" "$cache/go-build"
   archive="go$version.linux-$arch.tar.gz"
   toolchain="$cache/go$version-linux-$arch"
