@@ -13,9 +13,9 @@ curl -fsSLo /root/cloud-bt-install.sh https://raw.githubusercontent.com/HaJi-Lan
 
 安装后可运行 `bash /root/cloud-bt-install.sh` 打开管理菜单。若服务器上已有完整源码，在源码目录运行 `bash install.sh` 也可打开菜单。
 
-菜单提供「安装脚本」「卸载脚本」「重启脚本」「仅升级网页面板」「更新全部组件」五个选项。
+菜单提供「安装脚本」「卸载脚本」「重启脚本」「仅升级网页面板」「更新全部组件」「修改面板账号和密码」六个选项。
 
-- 安装时，可输入已解析到服务器的完整域名，例如 `bt.example.com`。安装通过 APT 获取 Transmission、FFmpeg 和 HTTPS 所需的 Caddy，并从 Go 官方站点获取经 SHA-256 校验的编译器。
+- 安装时，可输入已解析到服务器的完整域名，例如 `bt.example.com`。脚本先执行 `apt-get update` 和 `apt-get upgrade`，随后通过 APT 安装 FFmpeg 和 HTTPS 所需的 Caddy，并从 Go 官方站点获取经 SHA-256 校验的编译器。
 - 卸载会停止服务并移除程序。下载文件、任务、设置和证书会保留下来，可在重新安装时继续使用。
 - 重启会重启下载引擎、面板以及已配置的 HTTPS 服务。
 - 仅升级网页面板时，在更新后的源码目录运行 `bash install.sh upgrade`。脚本复用已校验的 Go 工具链，只重启面板，Transmission 会继续下载。启动检查失败时会尝试恢复上一版本。
@@ -34,9 +34,9 @@ bash install.sh install 8080 bt.example.com
 curl -fsSLo /root/cloud-bt-install.sh https://raw.githubusercontent.com/HaJi-Lan/Cloud-BT/main/install.sh && bash /root/cloud-bt-install.sh update
 ```
 
-更新会从 GitHub 获取新版管理脚本和源码，使用该版本指定的 Go 工具链重新构建网页面板，并通过服务器已配置的 APT 软件源更新 Transmission、FFmpeg、OpenSSL、curl、CA 证书及启用 HTTPS 时使用的 Caddy。下载任务、文件、面板设置、域名和 ACME 数据会继续使用。服务会短暂重启，面板启动检查失败时会尝试恢复旧版面板。
+更新会从 GitHub 获取新版管理脚本和源码，使用该版本指定的 Go 工具链重新构建网页面板，执行 `apt-get update` 和 `apt-get upgrade`，并更新 FFmpeg、OpenSSL、curl、CA 证书及启用 HTTPS 时使用的 Caddy。下载任务、文件、面板设置、域名和 ACME 数据会继续使用。服务会短暂重启，面板启动检查失败时会尝试恢复旧版面板。
 
-Transmission 的可升级版本由当前 APT 软件源决定。若软件源仍只提供 3.x，全局 Tracker 仍需 Transmission 4.0 或更新版本。
+安装和更新都会检测 APT 的 Transmission 候选版本。候选版本达到 4.0 时使用系统软件包。候选版本低于 4.0 或缺失时，脚本会校验并编译 Transmission 官方 4.1.4 源码，安装到 `/opt/cloud-bt/` 下的独立目录。两种方式都沿用 Cloud BT 的任务和配置目录。
 
 ## 打开面板
 
@@ -60,11 +60,15 @@ ssh -N -o ExitOnForwardFailure=yes -L 8080:127.0.0.1:8080 你的SSH用户@服务
 
 ### 登录
 
-账号为 `admin`，密码由安装脚本生成。服务器上可用以下命令查看网页密码。
+首次交互安装可设置面板账号和密码。账号留空使用 `admin`，密码留空则由脚本随机生成，并在安装完成后显示。账号支持 1–64 位英文字母、数字、点、下划线和连字符。密码输入时隐藏，自定义密码需输入两次。
+
+已安装的用户可在 root 终端选择菜单第 6 项，也可以直接运行以下命令。
 
 ```bash
-sudo sed -n 's/^CLOUDBT_PASSWORD=//p' /etc/cloud-bt/web.env
+bash /root/cloud-bt-install.sh credentials
 ```
+
+修改时，留空的项目会继续使用当前值。修改生效后用新的登录信息打开网页。旧版安装可先更新全部组件，再修改账号和密码。
 
 ## 下载与管理
 

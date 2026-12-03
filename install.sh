@@ -97,11 +97,101 @@ prepare_panel_build() {
   )
 }
 
+select_transmission_engine() {
+  local candidate installed version=4.1.4 source archive
+  local checksum=86e7aa020cdf64826447034bc85f4d3b7c848d8c0891d9dc9b9fddfb2c805d22
+  candidate=$(LC_ALL=C apt-cache policy transmission-daemon | sed -n 's/^ *Candidate: //p')
+  if [[ -n $candidate && $candidate != '(none)' ]] &&
+    dpkg --compare-versions "${candidate#*:}" ge 4.0; then
+    installed=$(dpkg-query -W -f='${db:Status-Status}' transmission-daemon 2>/dev/null || true)
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --no-install-recommends transmission-daemon
+    if [[ $installed != installed ]]; then
+      systemctl disable --now transmission-daemon.service
+    fi
+    installed=$(dpkg-query -W -f='${Version}' transmission-daemon)
+    dpkg --compare-versions "${installed#*:}" ge 4.0 ||
+      die 'APT 未安装 Transmission 4.0 或更新版本，请检查软件包锁定状态。'
+    engine_binary=/usr/bin/transmission-daemon
+    [[ -x $engine_binary ]] || die '无法找到 APT 安装的 Transmission 可执行文件。'
+    printf '使用 APT 提供的 Transmission %s。\n' "$installed"
+    return
+  fi
+
+  engine_binary=/opt/cloud-bt/transmission-$version/transmission-daemon
+  printf '当前 APT 候选版本为 %s，使用独立安装的 Transmission %s。\n' "${candidate:-(无)}" "$version"
+  if [[ -x $engine_binary ]] && "$engine_binary" --version >/dev/null; then
+    return
+  fi
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --no-install-recommends \
+    build-essential cmake pkg-config libcurl4-openssl-dev libpsl-dev libssl-dev xz-utils
+  source="$temp_dir/transmission-$version"
+  archive="$source.tar.xz"
+  curl -fLsS --retry 3 --connect-timeout 15 --max-time 180 \
+    "https://github.com/transmission/transmission/releases/download/$version/transmission-$version.tar.xz" -o "$archive"
+  printf '%s  %s\n' "$checksum" "$archive" | sha256sum --check --status ||
+    die 'Transmission 源码包 SHA-256 校验失败。'
+  tar -xJf "$archive" -C "$temp_dir"
+  cmake -S "$source" -B "$source/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+    -DENABLE_GTK=OFF -DENABLE_QT=OFF -DENABLE_MAC=OFF -DENABLE_UTILS=OFF -DENABLE_TESTS=OFF \
+    -DENABLE_NLS=OFF -DINSTALL_DOC=OFF -DINSTALL_WEB=OFF -DWITH_SYSTEMD=OFF -DWITH_CRYPTO=openssl
+  cmake --build "$source/build" --target transmission-daemon --parallel 2
+  "$source/build/daemon/transmission-daemon" --version
+  install -d -m 0755 "${engine_binary%/*}"
+  install -m 0755 "$source/build/daemon/transmission-daemon" "$engine_binary.new"
+  mv -fT -- "$engine_binary.new" "$engine_binary"
+}
+
+escape_double_quotes() {
+  local value=$1
+  value=${value//\\/\\\\}
+  printf '%s' "${value//\"/\\\"}"
+}
+
+validate_panel_credentials() {
+  local LC_ALL=C
+  [[ $web_username =~ ^[a-zA-Z0-9_.-]{1,64}$ ]] ||
+    die '面板账号须为 1–64 位字母、数字、点、下划线或连字符。'
+  [[ -n $web_password && ${#web_password} -le 256 && ! $web_password =~ [[:cntrl:]] ]] ||
+    die '面板密码须为 1–256 字节，且不能包含控制字符。'
+}
+
+read_panel_credentials() {
+  web_username=$(sed -n 's/^CLOUDBT_USERNAME=//p' "$conf/web.env")
+  web_username=${web_username:-admin}
+  web_password=$(sed -n 's/^CLOUDBT_PASSWORD=//p' "$conf/web.env")
+  # New passwords use quoted EnvironmentFile syntax. Older installs use bare hex.
+  if [[ $web_password == \"*\" ]]; then
+    web_password=${web_password:1:-1}
+    web_password=$(printf '%s' "$web_password" | sed 's/\\\(["\\]\)/\1/g')
+  fi
+  validate_panel_credentials
+}
+
+prompt_panel_credentials() {
+  local username password confirmation
+  printf '面板账号（回车使用 %s）：' "$web_username"
+  IFS= read -r username || die '未读取到账号。'
+  web_username=${username:-$web_username}
+  printf '%s' "$1"
+  IFS= read -rs password || die '未读取到密码。'
+  printf '\n'
+  if [[ -n $password ]]; then
+    printf '再次输入面板密码：'
+    IFS= read -rs confirmation || die '未读取到确认密码。'
+    printf '\n'
+    [[ $password == "$confirmation" ]] || die '两次输入的密码不一致。'
+    web_password=$password
+  fi
+  validate_panel_credentials
+}
+
+print_panel_credentials() {
+  printf 'CLOUDBT_USERNAME=%s\nCLOUDBT_PASSWORD="%s"\n' "$web_username" "$(escape_double_quotes "$web_password")"
+}
+
 write_panel_auth() {
-  local password
-  password=$(sed -n 's/^CLOUDBT_PASSWORD=//p' "$conf/web.env")
-  [[ $password =~ ^[a-f0-9]{48}$ ]] || die '请检查 /etc/cloud-bt/web.env 中的面板密码。'
-  printf 'user = "admin:%s"\n' "$password" > "$temp_dir/curl.conf"
+  read_panel_credentials
+  printf 'user = "%s:%s"\n' "$web_username" "$(escape_double_quotes "$web_password")" > "$temp_dir/curl.conf"
 }
 
 wait_for_panel() {
@@ -114,6 +204,35 @@ wait_for_panel() {
     sleep 1
   done
   return 1
+}
+
+change_panel_login() {
+  [[ -x $panel_binary && -f $unit_dir/cloud-bt.service && -f $conf/web.env ]] ||
+    die '请先安装 Cloud BT。'
+  [[ -t 0 ]] || die '请在终端交互修改面板账号和密码。'
+  local web_port web_username web_password
+  web_port=$(sed -n 's/^Environment=CLOUDBT_PORT=//p' "$unit_dir/cloud-bt.service")
+  [[ -n $web_port ]] || die '无法读取当前面板端口。'
+  temp_dir=$(mktemp -d "$conf/.login-XXXXXXXX")
+  trap 'rm -rf -- "$temp_dir"' EXIT
+  umask 077
+  cp -- "$conf/web.env" "$temp_dir/web.env.previous"
+  read_panel_credentials
+  prompt_panel_credentials '面板密码（回车保留当前密码）：'
+  sed '/^CLOUDBT_USERNAME=/d; /^CLOUDBT_PASSWORD=/d' "$temp_dir/web.env.previous" > "$temp_dir/web.env"
+  print_panel_credentials >> "$temp_dir/web.env"
+  mv -fT -- "$temp_dir/web.env" "$conf/web.env"
+  write_panel_auth
+  if systemctl restart cloud-bt.service && wait_for_panel "$web_port"; then
+    printf '面板登录信息已更新。当前账号为 %s。\n' "$web_username"
+    return
+  fi
+  mv -fT -- "$temp_dir/web.env.previous" "$conf/web.env"
+  write_panel_auth
+  if systemctl restart cloud-bt.service && wait_for_panel "$web_port"; then
+    die '新登录信息未通过检查，已恢复原账号和密码。'
+  fi
+  die '已恢复原账号和密码，面板尚未通过启动检查，请查看 cloud-bt 服务日志。'
 }
 
 deploy_panel_binary() {
@@ -335,6 +454,8 @@ install_cloud_bt() {
   local mode=$1
   shift
   local web_port=${1-} domain=${2-} previous_domain updating=false
+  local engine_binary caddy_installed rpc_password web_username web_password show_password=false
+  local packages=(ca-certificates curl ffmpeg openssl)
   if [[ $mode == update ]]; then
     updating=true
     [[ -x $panel_binary && -f $unit_dir/cloud-bt.service && -f $unit_dir/cloud-bt-engine.service ]] ||
@@ -342,7 +463,6 @@ install_cloud_bt() {
     web_port=$(sed -n 's/^Environment=CLOUDBT_PORT=//p' "$unit_dir/cloud-bt.service")
     [[ -n $web_port ]] || die '无法读取当前面板端口。'
   fi
-  find_source_dir
   if [[ -z $web_port && -f $unit_dir/cloud-bt.service ]]; then
     web_port=$(sed -n 's/^Environment=CLOUDBT_PORT=//p' "$unit_dir/cloud-bt.service")
   fi
@@ -373,31 +493,39 @@ install_cloud_bt() {
     die '现有 HTTPS 配置缺少域名，请运行安装并输入域名。'
   fi
 
-  if [[ $updating == true ]]; then
-    write_panel_auth
-    cp -- "$panel_binary" "$temp_dir/cloud-bt.previous"
-    prepare_panel_build
-    printf '正在更新 Cloud BT 的 APT 软件包。\n'
-  fi
-
-  stock_installed=$(dpkg-query -W -f='${db:Status-Status}' transmission-daemon 2>/dev/null || true)
-  packages=(ca-certificates curl ffmpeg openssl transmission-daemon)
+  printf '正在刷新 APT 软件源并升级系统软件包。\n'
+  apt-get update -o APT::Update::Error-Mode=any
+  DEBIAN_FRONTEND=noninteractive apt-get -y -o Dpkg::Options::=--force-confold upgrade
   if [[ -n $domain ]]; then
     caddy_installed=$(dpkg-query -W -f='${db:Status-Status}' caddy 2>/dev/null || true)
     packages+=(caddy)
   fi
-  apt-get update -o APT::Update::Error-Mode=any
   DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --no-install-recommends "${packages[@]}"
-  if [[ $stock_installed != installed ]]; then
-    systemctl disable --now transmission-daemon.service
-  fi
   if [[ -n $domain && $caddy_installed != installed ]]; then
     systemctl disable --now caddy.service
   fi
-
-  if [[ $updating == false ]]; then
-    prepare_panel_build
+  find_source_dir
+  if [[ ! -e $conf/web.env ]]; then
+    local generated_password
+    web_username=admin
+    generated_password=$(openssl rand -hex 24)
+    web_password=$generated_password
+    rpc_password=$(openssl rand -hex 24)
+    if [[ -t 0 ]]; then
+      prompt_panel_credentials '面板密码（回车自动生成）：'
+    fi
+    if [[ $web_password == "$generated_password" ]]; then
+      show_password=true
+    fi
+    umask 077
+    print_panel_credentials > "$temp_dir/web.env"
+    printf 'CLOUDBT_RPC_PASSWORD=%s\n' "$rpc_password" >> "$temp_dir/web.env"
   fi
+  if [[ -x $panel_binary && -f $unit_dir/cloud-bt.service ]]; then
+    cp -- "$panel_binary" "$temp_dir/cloud-bt.previous"
+  fi
+  select_transmission_engine
+  prepare_panel_build
 
   if ! id cloud-bt >/dev/null 2>&1; then
     useradd --system --user-group --home-dir "$state" --shell /usr/sbin/nologin cloud-bt
@@ -407,16 +535,13 @@ install_cloud_bt() {
   install -d -m 0750 -o cloud-bt -g cloud-bt "$state/transmission"
   install -d -m 0700 -o cloud-bt -g cloud-bt "$state/panel"
 
-  if [[ ! -e $conf/web.env ]]; then
-    web_password=$(openssl rand -hex 24)
-    rpc_password=$(openssl rand -hex 24)
-    printf 'CLOUDBT_PASSWORD=%s\nCLOUDBT_RPC_PASSWORD=%s\n' "$web_password" "$rpc_password" > "$temp_dir/web.env"
+  if [[ -f $temp_dir/web.env ]]; then
     install -m 0600 "$temp_dir/web.env" "$conf/web.env"
   fi
-  web_password=$(sed -n 's/^CLOUDBT_PASSWORD=//p' "$conf/web.env")
+  read_panel_credentials
   rpc_password=$(sed -n 's/^CLOUDBT_RPC_PASSWORD=//p' "$conf/web.env")
-  [[ $web_password =~ ^[a-f0-9]{48}$ && $rpc_password =~ ^[a-f0-9]{48}$ ]] ||
-    die '请检查 /etc/cloud-bt/web.env 中的 48 位十六进制密码。'
+  [[ $rpc_password =~ ^[a-f0-9]{48}$ ]] ||
+    die '请检查 /etc/cloud-bt/web.env 中的 Transmission RPC 密码。'
 
   if [[ ! -e $state/transmission/settings.json ]]; then
     cat > "$temp_dir/settings.json" <<EOF
@@ -464,7 +589,7 @@ RequiresMountsFor=$service_download_dir
 User=cloud-bt
 Group=cloud-bt
 UMask=0077
-ExecStart=/usr/bin/transmission-daemon --foreground --config-dir $state/transmission
+ExecStart=$engine_binary --foreground --config-dir $state/transmission
 Restart=on-failure
 RestartSec=2s
 TimeoutStopSec=60s
@@ -545,7 +670,12 @@ EOF
 
   install -d -m 0755 /usr/local/bin
   local engine_action=start
-  if [[ $updating == true ]] || ! cmp -s "$temp_dir/cloud-bt-engine.service" "$unit_dir/cloud-bt-engine.service"; then
+  if ! cmp -s "$temp_dir/cloud-bt-engine.service" "$unit_dir/cloud-bt-engine.service"; then
+    if [[ -f $unit_dir/cloud-bt-engine.service ]]; then
+      cp -- "$unit_dir/cloud-bt-engine.service" "$temp_dir/engine.previous"
+    fi
+    engine_action=restart
+  elif [[ $updating == true ]]; then
     engine_action=restart
   fi
   install -m 0644 "$temp_dir/cloud-bt-engine.service" "$temp_dir/cloud-bt.service" "$temp_dir/$mount_unit" "$unit_dir/"
@@ -553,16 +683,21 @@ EOF
   systemctl start "$mount_unit"
   [[ $service_download_dir -ef $download_dir ]] || die "下载目录挂载未指向 $download_dir。"
   systemctl enable cloud-bt-engine.service cloud-bt.service
-  systemctl "$engine_action" cloud-bt-engine.service
 
   write_panel_auth
-  deploy_panel_binary "$temp_dir/cloud-bt"
-  if ! systemctl restart cloud-bt.service || ! wait_for_panel "$web_port"; then
-    journalctl -u cloud-bt -u cloud-bt-engine -n 25 --no-pager >&2
-    if [[ $updating == true ]] &&
+  if ! systemctl "$engine_action" cloud-bt-engine.service ||
+    ! deploy_panel_binary "$temp_dir/cloud-bt" ||
+    ! systemctl restart cloud-bt.service || ! wait_for_panel "$web_port"; then
+    journalctl -u cloud-bt -u cloud-bt-engine -n 25 --no-pager >&2 || true
+    if [[ -f $temp_dir/engine.previous ]]; then
+      install -m 0644 "$temp_dir/engine.previous" "$unit_dir/cloud-bt-engine.service"
+      systemctl daemon-reload
+      systemctl restart cloud-bt-engine.service || true
+    fi
+    if [[ -f $temp_dir/cloud-bt.previous ]] &&
       deploy_panel_binary "$temp_dir/cloud-bt.previous" &&
       systemctl restart cloud-bt.service && wait_for_panel "$web_port"; then
-      die '新版面板未通过检查，已恢复原面板。APT 软件包已更新。'
+      die '新版组件未通过检查，已恢复原面板。APT 软件包已更新。'
     fi
     die '服务未通过启动检查，请根据日志排查。'
   fi
@@ -583,7 +718,10 @@ EOF
     return
   fi
   printf '\nCloud BT 已启动。\n'
-  printf '账号：admin\n密码：%s\n' "$web_password"
+  printf '面板账号：%s\n' "$web_username"
+  if [[ $show_password == true ]]; then
+    printf '面板密码：%s\n' "$web_password"
+  fi
   printf '下载目录：%s\n' "$download_dir"
   if [[ -n $domain ]]; then
     printf '浏览器打开 https://%s/ 。\n' "$domain"
@@ -595,7 +733,7 @@ EOF
 
 action=${1-}
 if [[ -z $action ]]; then
-  printf '1. 安装脚本\n2. 卸载脚本\n3. 重启脚本\n4. 仅升级网页面板\n5. 更新全部组件\n请选择 [1-5]：'
+  printf '1. 安装脚本\n2. 卸载脚本\n3. 重启脚本\n4. 仅升级网页面板\n5. 更新全部组件\n6. 修改面板账号和密码\n请选择 [1-6]：'
   read -r action || die '未读取到菜单选项。'
 else
   shift
@@ -626,6 +764,10 @@ case $action in
     [[ $# -eq 0 ]] || die '用法：sudo bash install.sh upgrade'
     upgrade_panel
     ;;
+  6|credentials)
+    [[ $# -eq 0 ]] || die '用法：bash install.sh credentials'
+    change_panel_login
+    ;;
   update-local)
     [[ $# -eq 0 ]] || die '用法：bash install.sh update'
     install_cloud_bt update
@@ -634,7 +776,7 @@ case $action in
     if [[ $action =~ ^[1-9][0-9]{3,4}$ && $# -eq 0 ]]; then
       install_cloud_bt install "$action"
     else
-      die '请选择菜单中的 1、2、3、4 或 5。'
+      die '请选择菜单中的 1 到 6。'
     fi
     ;;
 esac

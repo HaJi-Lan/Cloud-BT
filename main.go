@@ -41,6 +41,7 @@ type app struct {
 	downloadDir  string
 	downloadRoot *os.Root
 	passwordHash [sha256.Size]byte
+	username     string
 	trackerFile  string
 	trackerMu    sync.Mutex
 	refreshMu    sync.Mutex
@@ -83,6 +84,10 @@ func run() error {
 	if password == "" || rpcPassword == "" {
 		return errors.New("set CLOUDBT_PASSWORD and CLOUDBT_RPC_PASSWORD")
 	}
+	username := os.Getenv("CLOUDBT_USERNAME")
+	if username == "" {
+		username = "admin"
+	}
 	webPort, err := port("CLOUDBT_PORT", "8080")
 	if err != nil {
 		return err
@@ -113,6 +118,7 @@ func run() error {
 		downloadDir:  filepath.Clean(dir),
 		downloadRoot: root,
 		passwordHash: sha256.Sum256([]byte(password)),
+		username:     username,
 		trackerFile:  filepath.Join(filepath.Dir(filepath.Clean(dir)), "panel", "trackers.txt"),
 		feedClient:   newTrackerFeedClient(),
 		portZone:     portZone,
@@ -191,7 +197,7 @@ func (a *app) routes() http.Handler {
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
 		user, pass, ok := r.BasicAuth()
 		hash := sha256.Sum256([]byte(pass))
-		if !ok || user != "admin" || subtle.ConstantTimeCompare(hash[:], a.passwordHash[:]) != 1 {
+		if !ok || user != a.username || subtle.ConstantTimeCompare(hash[:], a.passwordHash[:]) != 1 {
 			w.Header().Set("WWW-Authenticate", `Basic realm="Cloud BT", charset="UTF-8"`)
 			apiError(w, http.StatusUnauthorized, "请登录")
 			return
