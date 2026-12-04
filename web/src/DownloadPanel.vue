@@ -6,7 +6,7 @@ import { percent, pollWhenVisible, size } from './display'
 import TaskFileRow from './TaskFileRow.vue'
 import VideoPlayer from './VideoPlayer.vue'
 
-const emit = defineEmits<{ connection: [string] }>()
+const connection = ref<{ message: string; online?: boolean }>({ message: '正在连接' })
 const states = ['已暂停', '等待校验', '校验中', '排队中', '下载中', '等待做种', '做种中']
 const tasks = shallowRef<Task[]>([])
 const files = shallowRef<TaskFile[]>([])
@@ -27,13 +27,9 @@ let activeTasks = false
 let refreshing = false
 let pendingRefresh = false
 
-function taskDetails(task: Task) {
-  const state = task.diskState || (task.metadataPercentComplete < 1 && task.status !== 0
+function taskState(task: Task) {
+  return task.diskState || (task.metadataPercentComplete < 1 && task.status !== 0
     ? '正在获取种子信息' : states[task.status] || '状态未知')
-  return [
-    state, percent(task.percentDone), size(task.totalSize),
-    '下载 ' + size(task.rateDownload) + '/s', '上传 ' + size(task.rateUpload) + '/s',
-  ].join(' · ')
 }
 
 function closeFiles() {
@@ -65,7 +61,7 @@ async function refresh() {
   try {
     tasks.value = await api<Task[] | null>('/api/tasks') || []
     activeTasks = tasks.value.some(task => (task.status >= 1 && task.status <= 5) || task.rateUpload > 0)
-    emit('connection', '已连接')
+    connection.value = { message: '已连接', online: true }
     const task = selected.value
     if (!task) return
     if (!tasks.value.some(item => item.hashString === task.hashString)) {
@@ -75,7 +71,7 @@ async function refresh() {
     const result = await api<TaskFile[] | null>(taskURL(task.hashString, 'files'))
     if (selected.value === task) files.value = result || []
   } catch (error) {
-    emit('connection', errorMessage(error))
+    connection.value = { message: errorMessage(error), online: false }
   } finally {
     refreshing = false
     if (pendingRefresh) {
@@ -167,8 +163,12 @@ pollWhenVisible(refreshDisk, () => 30000)
 
 <template>
   <div id="dashboard">
-    <section class="panel" aria-labelledby="add-title">
-      <h2 id="add-title">新建下载</h2>
+    <section class="panel composer" aria-labelledby="add-title">
+      <header class="section-head">
+        <h2 id="add-title">新建下载</h2>
+        <span id="connection" role="status"
+          :class="{ online: connection.online === true, error: connection.online === false }">{{ connection.message }}</span>
+      </header>
       <form id="download-form" @submit.prevent="addDownload">
         <div class="download-controls">
           <div class="download-source">
@@ -190,29 +190,43 @@ pollWhenVisible(refreshDisk, () => 30000)
       </form>
     </section>
 
-    <section class="panel" aria-labelledby="tasks-title">
+    <section class="panel task-panel" aria-labelledby="tasks-title">
       <header class="section-head">
-        <h2 id="tasks-title">下载任务</h2>
-        <div class="task-summary">
-          <span>当前 BT 端口 <strong id="peer-port">{{ port }}</strong></span>
-          <span>下载盘可用 <strong id="disk-space" :class="{ error: diskLow }">{{ diskSpace }}</strong></span>
-          <span>{{ tasks.length }} 项</span>
-        </div>
+        <h2 id="tasks-title">下载任务 <span class="task-count">{{ tasks.length }} 项</span></h2>
+        <dl class="task-summary">
+          <div><dt>当前 BT 端口</dt><dd id="peer-port">{{ port }}</dd></div>
+          <div><dt>下载盘可用</dt><dd id="disk-space" :class="{ error: diskLow }">{{ diskSpace }}</dd></div>
+        </dl>
       </header>
       <p v-if="!tasks.length" id="empty">暂无任务。添加磁力链接或上传种子后，任务会显示在这里。</p>
       <ul id="tasks" class="list">
         <li v-for="task in tasks" :key="task.hashString" class="task">
           <div class="task-body">
-            <h3>{{ task.name }}</h3>
-            <progress :value="task.percentDone * 100" max="100" aria-label="下载进度"></progress>
-            <p class="detail">{{ taskDetails(task) }}</p>
+            <div class="task-heading">
+              <h3>{{ task.name }}</h3>
+              <span class="task-state" :class="{
+                'state-active': task.status === 4 && !task.diskState && !task.errorString,
+                'state-seeding': task.status === 6 && !task.diskState && !task.errorString,
+                'state-error': task.errorString,
+              }">{{ taskState(task) }}</span>
+            </div>
+            <div class="task-progress">
+              <progress :value="task.percentDone * 100" max="100" aria-label="下载进度"></progress>
+              <span aria-hidden="true">{{ percent(task.percentDone) }}</span>
+            </div>
+            <p class="task-metrics detail">
+              <span>{{ size(task.totalSize) }}</span>
+              <span>下载 {{ size(task.rateDownload) }}/s</span>
+              <span>上传 {{ size(task.rateUpload) }}/s</span>
+            </p>
             <p v-if="task.errorString" class="error">{{ task.errorString }}</p>
           </div>
           <div class="task-actions">
-            <button type="button" class="secondary" data-action="files" @click="showFiles(task)">文件</button>
+            <button type="button" class="secondary" data-action="files"
+              :aria-expanded="selected?.hashString === task.hashString" @click="showFiles(task)">文件</button>
             <button type="button" class="secondary" data-action="toggle" :disabled="taskActions.has(task.hashString)"
               @click="taskAction(task, task.status === 0 ? 'resume' : 'pause')">{{ task.status === 0 ? '继续' : '暂停' }}</button>
-            <button type="button" class="secondary" data-action="remove" :disabled="taskActions.has(task.hashString)"
+            <button type="button" class="danger" data-action="remove" :disabled="taskActions.has(task.hashString)"
               @click="taskAction(task, 'remove')">删除</button>
           </div>
         </li>

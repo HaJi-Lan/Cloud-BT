@@ -1,28 +1,27 @@
 <script setup lang="ts">
-import { ref } from 'vue'
 import DownloadPanel from './DownloadPanel.vue'
 import TrackerPanel from './TrackerPanel.vue'
 import TransferPanel from './TransferPanel.vue'
 
 const panel = new URLSearchParams(location.search).get('panel')
 const dashboard = panel !== 'trackers' && panel !== 'transfer'
-const connection = ref('正在连接')
 
 if (!dashboard) document.title = (panel === 'trackers' ? 'Tracker 设置' : '传输') + ' · Cloud BT'
 </script>
 
 <template>
-  <main>
-    <header class="masthead">
-      <h1>Cloud BT</h1>
+  <header class="masthead">
+    <div class="masthead-inner">
+      <h1><a class="brand" href="/"><span class="brand-icon" aria-hidden="true"></span>Cloud BT</a></h1>
       <nav aria-label="面板导航">
-        <span v-if="dashboard" id="connection" role="status">{{ connection }}</span>
-        <a v-if="panel !== 'trackers'" href="/?panel=trackers">Tracker 设置</a>
-        <a v-if="panel !== 'transfer'" href="/?panel=transfer">传输</a>
-        <a v-if="!dashboard" href="/">返回下载面板</a>
+        <a href="/" :aria-current="dashboard ? 'page' : undefined">下载面板</a>
+        <a href="/?panel=trackers" :aria-current="panel === 'trackers' ? 'page' : undefined">Tracker 设置</a>
+        <a href="/?panel=transfer" :aria-current="panel === 'transfer' ? 'page' : undefined">传输</a>
       </nav>
-    </header>
-    <DownloadPanel v-if="dashboard" @connection="connection = $event" />
+    </div>
+  </header>
+  <main>
+    <DownloadPanel v-if="dashboard" />
     <TrackerPanel v-else-if="panel === 'trackers'" />
     <TransferPanel v-else />
   </main>
