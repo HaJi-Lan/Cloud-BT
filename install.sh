@@ -35,7 +35,7 @@ find_source_dir() {
   if [[ ${1-} != remote && -f ${BASH_SOURCE[0]-} ]]; then
     source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
   fi
-  if [[ -z $source_dir || ! -f $source_dir/go.mod || ! -f $source_dir/main.go || ! -f $source_dir/web/index.html ]]; then
+  if [[ -z $source_dir || ! -f $source_dir/go.mod || ! -f $source_dir/main.go || ! -f $source_dir/web/dist/index.html ]]; then
     command -v curl >/dev/null || die '需要 curl 才能下载 Cloud BT 源码。'
     printf '正在下载 Cloud BT 源码。\n'
     curl -fLsS --retry 3 --connect-timeout 15 --max-time 180 \
@@ -43,7 +43,7 @@ find_source_dir() {
     source_dir=$temp_dir/source
     mkdir -- "$source_dir"
     tar -xzf "$temp_dir/source.tar.gz" -C "$source_dir" --strip-components=1
-    [[ -f $source_dir/install.sh && -f $source_dir/go.mod && -f $source_dir/main.go && -f $source_dir/web/index.html ]] ||
+    [[ -f $source_dir/install.sh && -f $source_dir/go.mod && -f $source_dir/main.go && -f $source_dir/web/dist/index.html ]] ||
       die '下载的 Cloud BT 源码不完整。'
   fi
   case $source_dir/ in

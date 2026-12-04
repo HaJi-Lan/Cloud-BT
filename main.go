@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"mime"
 	"net"
@@ -30,7 +31,9 @@ import (
 	_ "time/tzdata"
 )
 
-//go:embed web/*
+// Install frontend dependencies with npm --prefix web ci before regenerating.
+//go:generate npm --prefix web run build
+//go:embed web/dist
 var assets embed.FS
 
 const maxTorrentSize = 8 << 20
@@ -191,9 +194,13 @@ func port(name, fallback string) (string, error) {
 
 func (a *app) routes() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /{$}", webAsset("index.html", "text/html; charset=utf-8"))
-	mux.HandleFunc("GET /app.js", webAsset("app.js", "text/javascript; charset=utf-8"))
-	mux.HandleFunc("GET /style.css", webAsset("style.css", "text/css; charset=utf-8"))
+	web, err := fs.Sub(assets, "web/dist")
+	if err != nil {
+		panic(err)
+	}
+	static := http.FileServerFS(web)
+	mux.Handle("GET /{$}", static)
+	mux.Handle("GET /assets/{name}", static)
 	mux.HandleFunc("GET /api/tasks", a.listTasks)
 	mux.HandleFunc("POST /api/magnet", a.addMagnet)
 	mux.HandleFunc("POST /api/torrent", a.addTorrent)
@@ -232,17 +239,6 @@ func (a *app) routes() http.Handler {
 		}
 		mux.ServeHTTP(w, r)
 	})
-}
-
-func webAsset(name, contentType string) http.HandlerFunc {
-	data, err := assets.ReadFile("web/" + name)
-	if err != nil {
-		panic(err)
-	}
-	return func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", contentType)
-		w.Write(data)
-	}
 }
 
 func (a *app) listTasks(w http.ResponseWriter, r *http.Request) {

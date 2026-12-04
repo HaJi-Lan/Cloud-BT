@@ -1,0 +1,236 @@
+<script setup lang="ts">
+import { nextTick, ref, shallowRef } from 'vue'
+import { api, APIError, errorMessage, taskURL } from './api'
+import type { Task, TaskFile, VideoFile } from './api'
+import { percent, pollWhenVisible, size } from './display'
+import TaskFileRow from './TaskFileRow.vue'
+import VideoPlayer from './VideoPlayer.vue'
+
+const emit = defineEmits<{ connection: [string] }>()
+const states = ['已暂停', '等待校验', '校验中', '排队中', '下载中', '等待做种', '做种中']
+const tasks = shallowRef<Task[]>([])
+const files = shallowRef<TaskFile[]>([])
+const selected = shallowRef<Task>()
+const filePanel = ref<HTMLElement>()
+const player = ref<InstanceType<typeof VideoPlayer>>()
+const port = ref<number | string>('—')
+const diskSpace = ref('—')
+const diskLow = ref(false)
+const magnet = ref('')
+const magnetInput = ref<HTMLInputElement>()
+const torrentInput = ref<HTMLInputElement>()
+const torrent = shallowRef<File>()
+const submitting = ref(false)
+const notice = ref({ text: '', error: false })
+const taskActions = ref(new Map<string, string>())
+let activeTasks = false
+let refreshing = false
+let pendingRefresh = false
+
+function taskDetails(task: Task) {
+  const state = task.diskState || (task.metadataPercentComplete < 1 && task.status !== 0
+    ? '正在获取种子信息' : states[task.status] || '状态未知')
+  return [
+    state, percent(task.percentDone), size(task.totalSize),
+    '下载 ' + size(task.rateDownload) + '/s', '上传 ' + size(task.rateUpload) + '/s',
+  ].join(' · ')
+}
+
+function closeFiles() {
+  player.value?.close()
+  selected.value = undefined
+  files.value = []
+}
+
+async function showFiles(task: Task) {
+  if (selected.value?.hashString !== task.hashString) {
+    files.value = []
+    selected.value = task
+  }
+  await nextTick()
+  filePanel.value?.scrollIntoView({ block: 'nearest' })
+  void refresh()
+}
+
+function showVideo(file: VideoFile, url: string) {
+  player.value?.open(file, url)
+}
+
+async function refresh() {
+  if (refreshing) {
+    pendingRefresh = true
+    return
+  }
+  refreshing = true
+  try {
+    tasks.value = await api<Task[] | null>('/api/tasks') || []
+    activeTasks = tasks.value.some(task => (task.status >= 1 && task.status <= 5) || task.rateUpload > 0)
+    emit('connection', '已连接')
+    const task = selected.value
+    if (!task) return
+    if (!tasks.value.some(item => item.hashString === task.hashString)) {
+      closeFiles()
+      return
+    }
+    const result = await api<TaskFile[] | null>(taskURL(task.hashString, 'files'))
+    if (selected.value === task) files.value = result || []
+  } catch (error) {
+    emit('connection', errorMessage(error))
+  } finally {
+    refreshing = false
+    if (pendingRefresh) {
+      pendingRefresh = false
+      void refresh()
+    }
+  }
+}
+
+async function taskAction(task: Task, action: 'pause' | 'resume' | 'remove') {
+  if (taskActions.value.has(task.hashString)) return
+  if (action === 'remove' && !window.confirm('删除此任务及服务器上的下载文件和解压文件？此操作无法撤销。')) return
+  taskActions.value.set(task.hashString, action)
+  try {
+    await api<void>(taskURL(task.hashString, action), '')
+    notice.value = { text: action === 'remove' ? '已删除任务及相关文件' : '已更新任务状态', error: false }
+    if (action === 'remove') void refreshDisk()
+    await refresh()
+  } catch (error) {
+    notice.value = { text: errorMessage(error), error: true }
+  } finally {
+    taskActions.value.delete(task.hashString)
+  }
+}
+
+async function refreshPort() {
+  try {
+    port.value = (await api<{ port: number }>('/api/peer-port')).port
+  } catch {
+    port.value = '暂不可用'
+  }
+}
+
+async function refreshDisk() {
+  try {
+    const { available, total } = await api<{ available: number; total: number }>('/api/disk-space')
+    diskLow.value = available < 1024 ** 3 || (total > 0 && available / total < 0.05)
+    diskSpace.value = size(available) + ' / ' + size(total) + (diskLow.value ? ' · 空间不足' : '')
+  } catch {
+    diskSpace.value = '暂不可用'
+    diskLow.value = false
+  }
+}
+
+function selectTorrent() {
+  torrent.value = torrentInput.value?.files?.[0]
+  notice.value = { text: '', error: false }
+}
+
+function clearTorrent() {
+  if (torrentInput.value) torrentInput.value.value = ''
+  selectTorrent()
+  magnetInput.value?.focus()
+}
+
+async function addDownload() {
+  if (submitting.value) return
+  const file = torrent.value
+  const source = file || magnet.value.trim()
+  if (!source) {
+    notice.value = { text: '请粘贴磁力链接或选择种子文件', error: true }
+    magnetInput.value?.focus()
+    return
+  }
+  if (file && file.size > 8 * 1024 * 1024) {
+    notice.value = { text: '种子文件大小上限为 8 MiB', error: true }
+    return
+  }
+  submitting.value = true
+  notice.value = { text: '', error: false }
+  try {
+    const task = await api<Task>(file ? '/api/torrent' : '/api/magnet', source)
+    magnet.value = ''
+    clearTorrent()
+    notice.value = { text: '已添加任务 ' + task.name, error: false }
+    void refresh()
+  } catch (error) {
+    notice.value = { text: errorMessage(error), error: true }
+    if (error instanceof APIError && error.status === 507) void refresh()
+  } finally {
+    submitting.value = false
+  }
+}
+
+pollWhenVisible(refresh, () => activeTasks ? 3000 : 15000)
+pollWhenVisible(refreshPort, () => 10000)
+pollWhenVisible(refreshDisk, () => 30000)
+</script>
+
+<template>
+  <div id="dashboard">
+    <section class="panel" aria-labelledby="add-title">
+      <h2 id="add-title">新建下载</h2>
+      <form id="download-form" @submit.prevent="addDownload">
+        <div class="download-controls">
+          <div class="download-source">
+            <input v-show="!torrent" id="magnet" ref="magnetInput" v-model="magnet" type="text" aria-label="磁力链接"
+              placeholder="粘贴磁力链接，或选择种子文件" maxlength="16384" autocomplete="off" spellcheck="false" :disabled="submitting">
+            <div v-if="torrent" id="selected-torrent" class="selected-torrent">
+              <span id="torrent-name">{{ torrent.name }}</span>
+              <button id="clear-torrent" type="button" class="secondary" :disabled="submitting" @click="clearTorrent">清除种子</button>
+            </div>
+          </div>
+          <div class="download-actions">
+            <input id="torrent" ref="torrentInput" type="file" accept=".torrent,application/x-bittorrent" hidden
+              :disabled="submitting" @change="selectTorrent">
+            <button id="choose-torrent" type="button" class="secondary" :disabled="submitting" @click="torrentInput?.click()">选择种子</button>
+            <button id="add-download" type="submit" :disabled="submitting">添加下载</button>
+          </div>
+        </div>
+        <p v-if="notice.text" id="notice" role="status" :class="{ error: notice.error }">{{ notice.text }}</p>
+      </form>
+    </section>
+
+    <section class="panel" aria-labelledby="tasks-title">
+      <header class="section-head">
+        <h2 id="tasks-title">下载任务</h2>
+        <div class="task-summary">
+          <span>当前 BT 端口 <strong id="peer-port">{{ port }}</strong></span>
+          <span>下载盘可用 <strong id="disk-space" :class="{ error: diskLow }">{{ diskSpace }}</strong></span>
+          <span>{{ tasks.length }} 项</span>
+        </div>
+      </header>
+      <p v-if="!tasks.length" id="empty">暂无任务。添加磁力链接或上传种子后，任务会显示在这里。</p>
+      <ul id="tasks" class="list">
+        <li v-for="task in tasks" :key="task.hashString" class="task">
+          <div class="task-body">
+            <h3>{{ task.name }}</h3>
+            <progress :value="task.percentDone * 100" max="100" aria-label="下载进度"></progress>
+            <p class="detail">{{ taskDetails(task) }}</p>
+            <p v-if="task.errorString" class="error">{{ task.errorString }}</p>
+          </div>
+          <div class="task-actions">
+            <button type="button" class="secondary" data-action="files" @click="showFiles(task)">文件</button>
+            <button type="button" class="secondary" data-action="toggle" :disabled="taskActions.has(task.hashString)"
+              @click="taskAction(task, task.status === 0 ? 'resume' : 'pause')">{{ task.status === 0 ? '继续' : '暂停' }}</button>
+            <button type="button" class="secondary" data-action="remove" :disabled="taskActions.has(task.hashString)"
+              @click="taskAction(task, 'remove')">删除</button>
+          </div>
+        </li>
+      </ul>
+    </section>
+
+    <section v-if="selected" id="file-panel" ref="filePanel" class="panel" aria-labelledby="files-title">
+      <header class="section-head">
+        <h2 id="files-title">任务文件</h2>
+        <button id="close-files" type="button" class="secondary" @click="closeFiles">收起</button>
+      </header>
+      <p id="file-task">{{ selected.name }}</p>
+      <ul id="files" :key="selected.hashString" class="list">
+        <li v-if="!files.length">等待种子文件列表</li>
+        <TaskFileRow v-for="(file, index) in files" :key="index" :file="file"
+          :url="taskURL(selected.hashString, 'files/' + index)" @preview="showVideo" />
+      </ul>
+    </section>
+    <VideoPlayer ref="player" />
+  </div>
+</template>
