@@ -14,6 +14,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -22,11 +23,14 @@ import (
 
 const maxVideoPageSize = 2 << 20
 const videoSourceAccept = "video/*,text/html;q=0.9,*/*;q=0.5"
+const videoReadTimeout = 30 * time.Second
 
 var (
 	errNoPageVideo                = errors.New("未找到可下载的视频文件。请尝试 MP4、WebM、MKV、MOV 等公开直链")
 	errVideoCandidatesUnavailable = errors.New("已找到视频地址，但来源未返回可下载的视频文件。地址可能已失效或需要登录")
 	errVideoPlaylist              = errors.New("找到的资源是 M3U8 分段流，当前需要可直接下载的视频文件")
+	errVideoNetwork               = errors.New("视频来源暂时无法访问")
+	errVideoInterrupted           = errors.New("视频传输中断或长时间没有收到数据")
 )
 
 func parseVideoURL(text string) (*url.URL, error) {
@@ -73,6 +77,7 @@ type resolvedVideo struct {
 	ext      string
 	width    int
 	height   int
+	quality  int
 }
 
 type videoCandidate struct {
@@ -83,6 +88,41 @@ type videoCandidate struct {
 type pageVideoCandidate struct {
 	link    string
 	quality int
+}
+
+type videoResponseBody struct {
+	io.ReadCloser
+	cancel  context.CancelFunc
+	timeout time.Duration
+	readErr error
+}
+
+func (body *videoResponseBody) Read(p []byte) (int, error) {
+	timer := time.AfterFunc(body.timeout, body.cancel)
+	n, err := body.ReadCloser.Read(p)
+	if !timer.Stop() {
+		err = errVideoInterrupted
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
+		body.readErr = err
+	}
+	return n, err
+}
+
+func (body *videoResponseBody) Close() error {
+	body.cancel()
+	return body.ReadCloser.Close()
+}
+
+func openVideoResponse(client *http.Client, req *http.Request) (*http.Response, error) {
+	ctx, cancel := context.WithCancel(req.Context())
+	response, err := client.Do(req.WithContext(ctx))
+	if err != nil {
+		cancel()
+		return nil, errVideoNetwork
+	}
+	response.Body = &videoResponseBody{ReadCloser: response.Body, cancel: cancel, timeout: videoReadTimeout}
+	return response, nil
 }
 
 func requestVideoSource(ctx context.Context, client *http.Client, target *url.URL, accept, referer string) (*http.Response, error) {
@@ -96,12 +136,15 @@ func requestVideoSource(ctx context.Context, client *http.Client, target *url.UR
 	if referer != "" {
 		req.Header.Set("Referer", referer)
 	}
-	response, err := client.Do(req)
+	response, err := openVideoResponse(client, req)
 	if err != nil {
-		return nil, errors.New("无法访问视频来源，请检查网址和服务器网络")
+		return nil, err
 	}
 	if response.StatusCode != http.StatusOK {
 		response.Body.Close()
+		if response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= 500 {
+			return nil, errVideoNetwork
+		}
 		return nil, errors.New("来源网站拒绝请求或资源已失效")
 	}
 	return response, nil
@@ -120,28 +163,31 @@ func plainVideoEncoding(response *http.Response) bool {
 	return encoding == "" || strings.EqualFold(encoding, "identity")
 }
 
-func resumeVideoSource(ctx context.Context, client *http.Client, full *http.Response, job siteVideoJob) *http.Response {
+func resumeVideoSource(ctx context.Context, client *http.Client, full *http.Response, job siteVideoJob) (*http.Response, error) {
 	if job.Bytes <= 0 || job.Bytes >= job.Total || job.Total != full.ContentLength ||
 		job.MediaURL != full.Request.URL.String() || job.ETag == "" || job.ETag != strongVideoETag(full) {
-		return nil
+		return nil, nil
 	}
 	req := full.Request.Clone(ctx)
 	req.Header.Set("Accept-Encoding", "identity")
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-", job.Bytes))
 	req.Header.Set("If-Range", job.ETag)
-	response, err := client.Do(req)
+	response, err := openVideoResponse(client, req)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	expectedRange := fmt.Sprintf("bytes %d-%d/%d", job.Bytes, job.Total-1, job.Total)
 	if response.StatusCode == http.StatusPartialContent && response.Request.URL.String() == job.MediaURL &&
 		response.Header.Get("Content-Range") == expectedRange &&
 		(response.ContentLength == -1 || response.ContentLength == job.Total-job.Bytes) &&
 		plainVideoEncoding(response) && (response.Header.Get("ETag") == "" || response.Header.Get("ETag") == job.ETag) {
-		return response
+		return response, nil
 	}
 	response.Body.Close()
-	return nil
+	if response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= 500 {
+		return nil, errVideoNetwork
+	}
+	return nil, nil
 }
 
 func resolveSiteVideo(ctx context.Context, client *http.Client, target *url.URL) (*resolvedVideo, error) {
@@ -152,16 +198,31 @@ func resolveSiteVideo(ctx context.Context, client *http.Client, target *url.URL)
 		}
 		return resolveVideoLinks(ctx, client, links, "https://x.com/")
 	}
-	response, err := requestVideoSource(ctx, client, target, videoSourceAccept, "")
+	probeCtx, cancel := context.WithCancel(ctx)
+	timer := time.AfterFunc(20*time.Second, cancel)
+	defer timer.Stop()
+	response, err := requestVideoSource(probeCtx, client, target, videoSourceAccept, "")
 	if err != nil {
+		cancel()
 		return nil, err
 	}
+	body := response.Body.(*videoResponseBody)
+	closeRequest := body.cancel
+	body.cancel = func() { closeRequest(); cancel() }
 	reader := bufio.NewReader(response.Body)
 	if video := identifySiteVideo(response, reader); video != nil {
-		video.width, video.height = probeSiteVideoDimensions(ctx, client, video)
-		return video, nil
+		video.width, video.height = probeSiteVideoDimensions(probeCtx, client, video)
+		if timer.Stop() {
+			return video, nil
+		}
+		response.Body.Close()
+		return nil, errVideoInterrupted
 	}
 	sample, _ := reader.Peek(512)
+	if body.readErr != nil {
+		response.Body.Close()
+		return nil, errVideoInterrupted
+	}
 	if isVideoPlaylist(sample) {
 		response.Body.Close()
 		return nil, errVideoPlaylist
@@ -174,55 +235,111 @@ func resolveSiteVideo(ctx context.Context, client *http.Client, target *url.URL)
 	page := response.Request.URL
 	links := pageVideoLinks(io.LimitReader(reader, maxVideoPageSize), page)
 	response.Body.Close()
+	if len(links) == 0 && body.readErr != nil {
+		return nil, errVideoInterrupted
+	}
 	origin := url.URL{Scheme: page.Scheme, Host: page.Host, Path: "/"}
 	return resolveVideoLinks(ctx, client, links, origin.String())
 }
 
+type videoProbeResult struct {
+	video *resolvedVideo
+	err   error
+}
+
+func probeVideoCandidate(ctx context.Context, client *http.Client, link videoCandidate, referer string, timeout time.Duration) videoProbeResult {
+	probeCtx, cancel := context.WithCancel(ctx)
+	timer := time.AfterFunc(timeout, cancel)
+	defer timer.Stop()
+	response, err := requestVideoSource(probeCtx, client, link.URL, videoSourceAccept, referer)
+	if err != nil {
+		cancel()
+		return videoProbeResult{err: err}
+	}
+	reader := bufio.NewReader(response.Body)
+	video := identifySiteVideo(response, reader)
+	if video != nil && response.ContentLength <= maxSiteVideoSize {
+		video.width, video.height = probeSiteVideoDimensions(probeCtx, client, video)
+		if timer.Stop() {
+			body := response.Body.(*videoResponseBody)
+			closeRequest := body.cancel
+			body.cancel = func() { closeRequest(); cancel() }
+			return videoProbeResult{video: video}
+		}
+	}
+	response.Body.Close()
+	if probeCtx.Err() != nil || response.Body.(*videoResponseBody).readErr != nil {
+		err = errVideoNetwork
+	} else if video != nil {
+		err = errSiteVideoTooLarge
+	} else if sample, _ := reader.Peek(512); isVideoPlaylist(sample) {
+		err = errVideoPlaylist
+	}
+	cancel()
+	return videoProbeResult{err: err}
+}
+
 func resolveVideoLinks(ctx context.Context, client *http.Client, links []videoCandidate, referer string) (*resolvedVideo, error) {
+	return probeVideoLinks(ctx, client, links, referer, 8*time.Second)
+}
+
+func probeVideoLinks(ctx context.Context, client *http.Client, links []videoCandidate, referer string, timeout time.Duration) (*resolvedVideo, error) {
 	if len(links) == 0 {
 		return nil, errNoPageVideo
 	}
-	foundPlaylist := false
-	foundOversized := false
+	var foundPlaylist, foundOversized, foundNetworkError bool
 	var best *resolvedVideo
-	bestResolution, bestLongEdge := -1, 0
-	for _, link := range links {
-		if ctx.Err() != nil {
-			if best != nil {
-				best.response.Body.Close()
+	bestResolution, bestLongEdge, bestIndex := -1, 0, len(links)
+	type indexedProbe struct {
+		index int
+		videoProbeResult
+	}
+	indices := make(chan int, len(links))
+	for i := range links {
+		indices <- i
+	}
+	close(indices)
+	results := make(chan indexedProbe)
+	var workers sync.WaitGroup
+	for range min(3, len(links)) {
+		workers.Go(func() {
+			for i := range indices {
+				if ctx.Err() != nil {
+					return
+				}
+				results <- indexedProbe{i, probeVideoCandidate(ctx, client, links[i], referer, timeout)}
 			}
-			return nil, ctx.Err()
-		}
-		response, err := requestVideoSource(ctx, client, link.URL, videoSourceAccept, referer)
-		if err != nil {
-			continue
-		}
-		reader := bufio.NewReader(response.Body)
-		if video := identifySiteVideo(response, reader); video != nil {
-			if response.ContentLength > maxSiteVideoSize {
-				foundOversized = true
-				response.Body.Close()
-				continue
-			}
-			video.width, video.height = probeSiteVideoDimensions(ctx, client, video)
-			resolution, longEdge := link.quality, 0
+		})
+	}
+	go func() { workers.Wait(); close(results) }()
+	for result := range results {
+		if video := result.video; video != nil {
+			video.quality = links[result.index].quality
+			resolution, longEdge := links[result.index].quality, 0
 			if video.height > 0 && video.width > 0 {
 				resolution = min(video.width, video.height)
 				longEdge = max(video.width, video.height)
 			}
-			if resolution > bestResolution || (resolution == bestResolution && longEdge > bestLongEdge) {
+			if resolution > bestResolution || (resolution == bestResolution &&
+				(longEdge > bestLongEdge || (longEdge == bestLongEdge && result.index < bestIndex))) {
 				if best != nil {
 					best.response.Body.Close()
 				}
-				best, bestResolution, bestLongEdge = video, resolution, longEdge
+				best, bestResolution, bestLongEdge, bestIndex = video, resolution, longEdge, result.index
 				continue
 			}
-			response.Body.Close()
+			video.response.Body.Close()
 			continue
 		}
-		sample, _ := reader.Peek(512)
-		foundPlaylist = foundPlaylist || isVideoPlaylist(sample)
-		response.Body.Close()
+		foundPlaylist = foundPlaylist || result.err == errVideoPlaylist
+		foundOversized = foundOversized || result.err == errSiteVideoTooLarge
+		foundNetworkError = foundNetworkError || result.err == errVideoNetwork
+	}
+	if ctx.Err() != nil {
+		if best != nil {
+			best.response.Body.Close()
+		}
+		return nil, ctx.Err()
 	}
 	if best != nil {
 		return best, nil
@@ -232,6 +349,9 @@ func resolveVideoLinks(ctx context.Context, client *http.Client, links []videoCa
 	}
 	if foundPlaylist {
 		return nil, errVideoPlaylist
+	}
+	if foundNetworkError {
+		return nil, errVideoNetwork
 	}
 	return nil, errVideoCandidatesUnavailable
 }

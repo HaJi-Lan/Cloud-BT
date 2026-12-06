@@ -25,15 +25,27 @@ var (
 )
 
 type diskSpace struct {
-	Available uint64 `json:"available"`
-	Total     uint64 `json:"total"`
+	Available  uint64  `json:"available"`
+	Total      uint64  `json:"total"`
+	Assignable *uint64 `json:"assignable,omitempty"`
 }
 
 func (a *app) getDiskSpace(w http.ResponseWriter, r *http.Request) {
+	a.diskMu.Lock()
+	defer a.diskMu.Unlock()
 	space, err := downloadDiskSpace(a.downloadDir)
 	if err != nil {
 		apiError(w, http.StatusServiceUnavailable, "暂时无法读取下载盘空间")
 		return
+	}
+	if tasks, err := a.diskDownloadTasks(r.Context()); err == nil {
+		// Sample free space after checking allocations so new allocations are
+		// never credited against an older, larger free-space reading.
+		if current, err := downloadDiskSpace(a.downloadDir); err == nil {
+			space = current
+			available := a.assignableDiskSpace(space, tasks, "")
+			space.Assignable = &available
+		}
 	}
 	writeJSON(w, http.StatusOK, space)
 }
@@ -45,6 +57,7 @@ type downloadTask struct {
 	Metadata  float64  `json:"metadataPercentComplete"`
 	Remaining *uint64  `json:"leftUntilDone"`
 	Labels    []string `json:"labels"`
+	Allocated uint64   `json:"-"`
 }
 
 func (a *app) downloadTasks(ctx context.Context) ([]downloadTask, error) {
@@ -56,6 +69,73 @@ func (a *app) downloadTasks(ctx context.Context) ([]downloadTask, error) {
 	}}
 	err := a.rpc.call(ctx, "torrent-get", args, &result)
 	return result.Tasks, err
+}
+
+func (a *app) diskDownloadTasks(ctx context.Context) ([]downloadTask, error) {
+	tasks, err := a.downloadTasks(ctx)
+	if err != nil || a.downloadRoot == nil || !supportsAllocationCheck {
+		return tasks, err
+	}
+	ids := make([]string, 0, len(tasks))
+	for _, task := range tasks {
+		if task.Directory == a.downloadDir && task.Metadata >= 1 && task.Remaining != nil && *task.Remaining > 0 {
+			ids = append(ids, task.Hash)
+		}
+	}
+	if len(ids) == 0 {
+		return tasks, nil
+	}
+	var details struct {
+		Torrents []struct {
+			Hash  string `json:"hashString"`
+			Files []struct {
+				Name      string `json:"name"`
+				Length    uint64 `json:"length"`
+				Completed uint64 `json:"bytesCompleted"`
+			} `json:"files"`
+			Stats []struct {
+				Wanted bool `json:"wanted"`
+			} `json:"fileStats"`
+		} `json:"torrents"`
+	}
+	args := map[string]any{"ids": ids, "fields": []string{"hashString", "files", "fileStats"}}
+	if err := a.rpc.call(ctx, "torrent-get", args, &details); err != nil {
+		return tasks, nil
+	}
+	byHash := make(map[string]*downloadTask, len(tasks))
+	for i := range tasks {
+		byHash[tasks[i].Hash] = &tasks[i]
+	}
+	claimed := make(map[string]bool)
+	for _, torrent := range details.Torrents {
+		task := byHash[torrent.Hash]
+		if task == nil || task.Remaining == nil || len(torrent.Files) != len(torrent.Stats) {
+			continue
+		}
+		for i, file := range torrent.Files {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if !torrent.Stats[i].Wanted || file.Completed >= file.Length || !filepath.IsLocal(file.Name) {
+				continue
+			}
+			name := filepath.Clean(file.Name)
+			key := strings.TrimSuffix(name, ".part")
+			if claimed[key] {
+				continue
+			}
+			claimed[key] = true
+			allocated := allocatedDownloadFile(a.downloadRoot, name, file.Length)
+			if allocated > file.Completed {
+				task.Allocated += min(*task.Remaining-task.Allocated, allocated-file.Completed)
+			}
+		}
+	}
+	return tasks, nil
+}
+
+func (task downloadTask) unallocated() uint64 {
+	return *task.Remaining - min(*task.Remaining, task.Allocated)
 }
 
 func reportDownloadError(w http.ResponseWriter, err error) {
@@ -107,7 +187,11 @@ func (a *app) setDownloadRunning(ctx context.Context, hash string, start bool) e
 		a.diskMu.Lock()
 		defer a.diskMu.Unlock()
 	}
-	tasks, err := a.downloadTasks(ctx)
+	loadTasks := a.downloadTasks
+	if start {
+		loadTasks = a.diskDownloadTasks
+	}
+	tasks, err := loadTasks(ctx)
 	if err != nil {
 		return err
 	}
@@ -155,8 +239,8 @@ func (a *app) setDownloadRunning(ctx context.Context, hash string, start bool) e
 		return errTaskBusy
 	}
 
-	if *task.Remaining > 0 {
-		if err := a.checkDownloadSpace(tasks, task.Hash, *task.Remaining); err != nil {
+	if task.unallocated() > 0 {
+		if err := a.checkDownloadSpace(tasks, task.Hash, task.unallocated()); err != nil {
 			return err
 		}
 	}
@@ -193,34 +277,33 @@ func (a *app) checkDownloadSpace(tasks []downloadTask, except string, needed uin
 	if err != nil {
 		return errDiskRead
 	}
-	buffer := min(space.Total/100, 1<<30)
-	if buffer > space.Available || a.archiveSpace > space.Available-buffer {
-		return errDiskFull
-	}
-	available := space.Available - buffer - a.archiveSpace
-	if a.siteVideoSpace > available {
-		return errDiskFull
-	}
-	available -= a.siteVideoSpace
-	for _, task := range tasks {
-		if task.Hash == except || task.Directory != a.downloadDir || task.Status == 0 || task.Metadata < 1 {
-			continue
-		}
-		if task.Remaining == nil || *task.Remaining > available {
-			return errDiskFull
-		}
-		available -= *task.Remaining
-	}
-	if needed > available {
+	if needed > a.assignableDiskSpace(space, tasks, except) {
 		return errDiskFull
 	}
 	return nil
 }
 
+func (a *app) assignableDiskSpace(space diskSpace, tasks []downloadTask, except string) uint64 {
+	available := space.Available - min(space.Available, min(space.Total/100, 1<<30))
+	for _, reserved := range []uint64{a.archiveSpace, a.siteVideoSpace} {
+		available -= min(available, reserved)
+	}
+	for _, task := range tasks {
+		if task.Hash == except || task.Directory != a.downloadDir || task.Status == 0 || task.Metadata < 1 {
+			continue
+		}
+		if task.Remaining == nil || task.unallocated() >= available {
+			return 0
+		}
+		available -= task.unallocated()
+	}
+	return available
+}
+
 func (a *app) reserveArchiveSpace(ctx context.Context, needed uint64) error {
 	a.diskMu.Lock()
 	defer a.diskMu.Unlock()
-	tasks, err := a.downloadTasks(ctx)
+	tasks, err := a.diskDownloadTasks(ctx)
 	if err != nil {
 		return errors.New("无法检查下载任务占用的磁盘空间")
 	}

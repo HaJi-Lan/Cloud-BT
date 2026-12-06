@@ -15,6 +15,7 @@ const filePanel = ref<HTMLElement>()
 const player = ref<InstanceType<typeof VideoPlayer>>()
 const port = ref<number | string>('—')
 const diskSpace = ref('—')
+const assignableSpace = ref('—')
 const diskLow = ref(false)
 const magnet = ref('')
 const magnetInput = ref<HTMLInputElement>()
@@ -108,11 +109,13 @@ async function refreshPort() {
 
 async function refreshDisk() {
   try {
-    const { available, total } = await api<{ available: number; total: number }>('/api/disk-space')
-    diskLow.value = available < 1024 ** 3 || (total > 0 && available / total < 0.05)
-    diskSpace.value = size(available) + ' / ' + size(total) + (diskLow.value ? ' · 空间不足' : '')
+    const { available, total, assignable } = await api<{ available: number; total: number; assignable?: number }>('/api/disk-space')
+    diskLow.value = (assignable ?? available) < 1024 ** 3
+    diskSpace.value = size(available) + ' / ' + size(total)
+    assignableSpace.value = assignable === undefined ? '暂不可用' : size(assignable)
   } catch {
     diskSpace.value = '暂不可用'
+    assignableSpace.value = '暂不可用'
     diskLow.value = false
   }
 }
@@ -250,7 +253,8 @@ pollWhenVisible(refreshDisk, () => 30000)
         <h2 id="tasks-title">下载任务 <span class="task-count">{{ tasks.length }} 项</span></h2>
         <dl class="task-summary">
           <div><dt>当前 BT 端口</dt><dd id="peer-port">{{ port }}</dd></div>
-          <div><dt>下载盘可用</dt><dd id="disk-space" :class="{ error: diskLow }">{{ diskSpace }}</dd></div>
+          <div><dt>下载盘剩余</dt><dd id="disk-space">{{ diskSpace }}</dd></div>
+          <div><dt>可分配给新任务</dt><dd :class="{ error: diskLow }">{{ assignableSpace }}</dd></div>
         </dl>
       </header>
       <p v-if="!tasks.length" id="empty">暂无任务。添加磁力链接或上传种子后，任务会显示在这里。</p>

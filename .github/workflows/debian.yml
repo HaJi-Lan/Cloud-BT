@@ -1,0 +1,83 @@
+name: Debian 12 integration
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  debian:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build web panel
+        run: |
+          npm ci --prefix web
+          npm run build --prefix web
+          git diff --exit-code -- web/dist
+          test -z "$(git ls-files --others --exclude-standard web/dist)"
+      - name: Boot Debian 12 with systemd
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils
+          curl -fLSs --retry 3 https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-generic-amd64.qcow2 -o debian.qcow2
+          qemu-img resize debian.qcow2 24G
+          ssh-keygen -q -t ed25519 -N '' -f "$RUNNER_TEMP/debian-key"
+          cat > user-data <<EOF
+          #cloud-config
+          users:
+            - name: ci
+              sudo: ALL=(ALL) NOPASSWD:ALL
+              shell: /bin/bash
+              ssh_authorized_keys:
+                - $(cat "$RUNNER_TEMP/debian-key.pub")
+          EOF
+          printf 'instance-id: cloud-bt-ci\nlocal-hostname: cloud-bt-ci\n' > meta-data
+          cloud-localds seed.img user-data meta-data
+          accel=tcg
+          if [ -c /dev/kvm ]; then
+            sudo chmod g+rw /dev/kvm
+            sudo chgrp "$(id -gn)" /dev/kvm
+            accel=kvm
+          fi
+          qemu-system-x86_64 -daemonize -display none -serial file:debian-console.log \
+            -accel "$accel" -m 4096 -smp 2 \
+            -drive file=debian.qcow2,format=qcow2,if=virtio \
+            -drive file=seed.img,format=raw,if=virtio,readonly=on \
+            -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2222-:22
+          cat > "$RUNNER_TEMP/debian-ssh" <<EOF
+          Host cloud-bt-ci
+            HostName 127.0.0.1
+            Port 2222
+            User ci
+            IdentityFile $RUNNER_TEMP/debian-key
+            StrictHostKeyChecking accept-new
+            UserKnownHostsFile $RUNNER_TEMP/debian-known-hosts
+            BatchMode yes
+            ConnectTimeout 3
+          EOF
+          for attempt in {1..90}; do
+            if ssh -F "$RUNNER_TEMP/debian-ssh" cloud-bt-ci true; then exit 0; fi
+            sleep 2
+          done
+          exit 1
+      - name: Verify installation, upgrades and downloads
+        run: |
+          git ls-files -z | tar --null -T - -czf "$RUNNER_TEMP/source.tar.gz"
+          scp -F "$RUNNER_TEMP/debian-ssh" "$RUNNER_TEMP/source.tar.gz" cloud-bt-ci:/tmp/source.tar.gz
+          ssh -F "$RUNNER_TEMP/debian-ssh" cloud-bt-ci 'sudo cloud-init status --wait && mkdir -p ~/cloud-bt && tar -xzf /tmp/source.tar.gz -C ~/cloud-bt && cd ~/cloud-bt && sudo bash .github/test-debian.sh'
+      - name: Show Debian logs on failure
+        if: failure()
+        run: |
+          tail -n 120 debian-console.log || true
+          ssh -F "$RUNNER_TEMP/debian-ssh" cloud-bt-ci 'sudo journalctl -u cloud-bt -u cloud-bt-engine -u cloud-bt-https -n 80 --no-pager' || true

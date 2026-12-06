@@ -122,6 +122,7 @@ pollWhenVisible(refresh, () => running.value ? 1500 : 5000)
           <p class="task-metrics detail site-video-meta">
             <span v-if="job.name">{{ job.source }}</span>
             <span v-if="job.width && job.height">{{ job.width }} × {{ job.height }}</span>
+            <span v-else-if="job.quality">标称 {{ job.quality }}p</span>
             <span v-if="job.bytes">{{ size(job.bytes) }}{{ (job.state === 'running' || job.state === 'paused') && job.total ? ' / ' + size(job.total) : '' }}</span>
             <span v-else-if="job.state === 'running'">正在读取视频来源…</span>
           </p>

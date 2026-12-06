@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 func xVideoPost(target *url.URL) (uint64, int) {
@@ -49,6 +50,8 @@ type xVideoVariant struct {
 }
 
 func xVideoLinks(ctx context.Context, client *http.Client, id uint64, index int) ([]videoCandidate, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	endpoint := url.URL{Scheme: "https", Host: "cdn.syndication.twimg.com", Path: "/tweet-result",
 		RawQuery: url.Values{"id": {strconv.FormatUint(id, 10)}, "lang": {"en"}, "token": {xEmbedToken(id)}}.Encode()}
 	response, err := requestVideoSource(ctx, client, &endpoint, "application/json", "")
@@ -71,6 +74,9 @@ func xVideoLinks(ctx context.Context, client *http.Client, id uint64, index int)
 		} `json:"video"`
 	}
 	if err := json.NewDecoder(io.LimitReader(response.Body, maxVideoPageSize)).Decode(&post); err != nil {
+		if response.Body.(*videoResponseBody).readErr != nil {
+			return nil, errVideoInterrupted
+		}
 		return nil, errors.New("无法读取 X 的公开帖子数据")
 	}
 	if post.Kind != "Tweet" {

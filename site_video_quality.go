@@ -61,6 +61,8 @@ const maxVideoMetadata = 2 << 20
 // If the movie atom is near the end, request its bytes through the same client.
 func probeSiteVideoDimensions(ctx context.Context, client *http.Client, video *resolvedVideo) (int, int) {
 	switch video.ext {
+	case ".mkv", ".webm":
+		return probeMatroskaDimensions(ctx, client, video)
 	case ".mp4", ".mov", ".3gp":
 	default:
 		return 0, 0
@@ -98,6 +100,101 @@ func probeSiteVideoDimensions(ctx context.Context, client *http.Client, video *r
 		data = data[min(size, int64(len(data))):]
 	}
 	return 0, 0
+}
+
+func probeMatroskaDimensions(ctx context.Context, client *http.Client, video *resolvedVideo) (int, int) {
+	prefix, _ := video.reader.Peek(video.reader.Buffered())
+	if width, height := matroskaDimensions(prefix); width > 0 && height > 0 {
+		return width, height
+	}
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	return matroskaDimensions(readVideoRange(ctx, client, video.response, 0, min(video.response.ContentLength, 128<<10)))
+}
+
+func matroskaDimensions(data []byte) (int, int) {
+	segment := findEBMLElement(data, 0x18538067, true)
+	tracks := findEBMLElement(segment, 0x1654AE6B, false)
+	width, height := 0, 0
+	for len(tracks) > 0 {
+		id, body, rest := readEBMLElement(tracks, false)
+		if id == 0 {
+			break
+		}
+		tracks = rest
+		if id != 0xAE || ebmlUint(findEBMLElement(body, 0x83, false)) != 1 {
+			continue
+		}
+		video := findEBMLElement(body, 0xE0, false)
+		w := ebmlUint(findEBMLElement(video, 0xB0, false))
+		h := ebmlUint(findEBMLElement(video, 0xBA, false))
+		if w > 0 && h > 0 && (min(w, h) > min(width, height) ||
+			(min(w, h) == min(width, height) && max(w, h) > max(width, height))) {
+			width, height = w, h
+		}
+	}
+	return width, height
+}
+
+func findEBMLElement(data []byte, wanted uint64, allowPartial bool) []byte {
+	for len(data) > 0 {
+		id, body, rest := readEBMLElement(data, allowPartial)
+		if id == 0 || id == wanted {
+			return body
+		}
+		data = rest
+	}
+	return nil
+}
+
+func readEBMLElement(data []byte, allowPartial bool) (uint64, []byte, []byte) {
+	id, idLength := ebmlVInt(data, false)
+	size, sizeLength := ebmlVInt(data[idLength:], true)
+	if idLength == 0 || idLength > 4 || sizeLength == 0 {
+		return 0, nil, nil
+	}
+	data = data[idLength+sizeLength:]
+	unknown := size == (uint64(1)<<(7*sizeLength))-1
+	if unknown || size > uint64(len(data)) {
+		if allowPartial {
+			return id, data, nil
+		}
+		return 0, nil, nil
+	}
+	return id, data[:size], data[size:]
+}
+
+func ebmlVInt(data []byte, stripMarker bool) (uint64, int) {
+	if len(data) == 0 || data[0] == 0 {
+		return 0, 0
+	}
+	length, marker := 1, byte(0x80)
+	for data[0]&marker == 0 {
+		length++
+		marker >>= 1
+	}
+	if length > len(data) {
+		return 0, 0
+	}
+	value := uint64(data[0])
+	if stripMarker {
+		value &= uint64(marker - 1)
+	}
+	for _, digit := range data[1:length] {
+		value = value<<8 | uint64(digit)
+	}
+	return value, length
+}
+
+func ebmlUint(data []byte) int {
+	if len(data) > 2 {
+		return 0
+	}
+	value := 0
+	for _, digit := range data {
+		value = value<<8 | int(digit)
+	}
+	return value
 }
 
 func readVideoRange(ctx context.Context, client *http.Client, full *http.Response, offset, size int64) []byte {

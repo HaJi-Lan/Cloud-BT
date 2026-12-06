@@ -38,6 +38,7 @@ type siteVideoJob struct {
 	DirectPreview bool      `json:"directPreview,omitempty"`
 	Width         int       `json:"width,omitempty"`
 	Height        int       `json:"height,omitempty"`
+	Quality       int       `json:"quality,omitempty"`
 	SourceURL     string    `json:"-"`
 	MediaURL      string    `json:"-"`
 	ETag          string    `json:"-"`
@@ -227,7 +228,7 @@ func (a *app) addSiteVideo(w http.ResponseWriter, r *http.Request) {
 // The caller holds the library mutex while installing a worker.
 func (a *app) startSiteVideo(job siteVideoJob, target *url.URL) {
 	library := a.siteVideos
-	ctx, cancel := context.WithTimeout(a.archiveCtx, time.Hour)
+	ctx, cancel := context.WithCancel(a.archiveCtx)
 	download := &siteVideoDownload{id: job.ID, cancel: cancel, done: make(chan struct{})}
 	library.jobs[job.ID] = job
 	library.active = download
@@ -239,10 +240,7 @@ func (a *app) runSiteVideo(ctx context.Context, download *siteVideoDownload, job
 	library := a.siteVideos
 	defer library.work.Done()
 	defer download.cancel()
-	err := a.storeSiteVideo(ctx, &job, target)
-	a.diskMu.Lock()
-	a.siteVideoSpace = 0
-	a.diskMu.Unlock()
+	err := a.downloadSiteVideo(ctx, &job, target)
 	library.mu.Lock()
 	defer library.mu.Unlock()
 	defer close(download.done)
@@ -259,8 +257,11 @@ func (a *app) runSiteVideo(ctx context.Context, download *siteVideoDownload, job
 			log.Printf("pause website video %s: %v", job.ID, err)
 			download.err = errors.New("无法保存暂停状态")
 		}
-	case errors.Is(ctx.Err(), context.DeadlineExceeded):
-		library.finishFailed(&job, errors.New("视频下载超时，请重新提交"))
+	case siteVideoRetryable(err) || (err != nil && job.Bytes > 0 && job.ETag != ""):
+		job.Error = err.Error() + "，可点击「继续」重试"
+		if err := library.pause(&job); err != nil {
+			log.Printf("save interrupted website video %s: %v", job.ID, err)
+		}
 	case err != nil:
 		library.finishFailed(&job, err)
 	default:
@@ -270,6 +271,34 @@ func (a *app) runSiteVideo(ctx context.Context, download *siteVideoDownload, job
 	}
 	library.jobs[job.ID] = job
 	download.job = job
+}
+
+func siteVideoRetryable(err error) bool {
+	return errors.Is(err, errVideoNetwork) || errors.Is(err, errVideoInterrupted)
+}
+
+func (a *app) downloadSiteVideo(ctx context.Context, job *siteVideoJob, target *url.URL) error {
+	for attempt := 0; ; attempt++ {
+		err := a.storeSiteVideo(ctx, job, target)
+		a.diskMu.Lock()
+		a.siteVideoSpace = 0
+		a.diskMu.Unlock()
+		if ctx.Err() != nil || !siteVideoRetryable(err) || attempt == 2 || (job.Bytes > 0 && job.ETag == "") {
+			return err
+		}
+		job.Error = "连接中断，正在重试"
+		a.siteVideos.mu.Lock()
+		a.siteVideos.jobs[job.ID] = *job
+		a.siteVideos.mu.Unlock()
+		timer := time.NewTimer(time.Second << attempt)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		}
+		job.Error = ""
+	}
 }
 
 func (a *app) storeSiteVideo(ctx context.Context, job *siteVideoJob, target *url.URL) error {
@@ -284,7 +313,11 @@ func (a *app) storeSiteVideo(ctx context.Context, job *siteVideoJob, target *url
 	}
 	source := io.Reader(video.reader)
 	flags := os.O_WRONLY | os.O_CREATE | os.O_TRUNC
-	if response := resumeVideoSource(ctx, library.client, video.response, *job); response != nil {
+	response, err := resumeVideoSource(ctx, library.client, video.response, *job)
+	if err != nil {
+		return err
+	}
+	if response != nil {
 		defer response.Body.Close()
 		video.response.Body.Close()
 		source = response.Body
@@ -292,6 +325,17 @@ func (a *app) storeSiteVideo(ctx context.Context, job *siteVideoJob, target *url
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	total, offset := job.Total, job.Bytes
+	if response == nil {
+		total, offset = max(0, video.response.ContentLength), 0
+	}
+	// Reserve before replacing a partial download, so a disk-space error
+	// leaves the previously downloaded bytes available.
+	if total > offset {
+		if err := a.reserveSiteVideoSpace(ctx, uint64(total-offset)); err != nil {
+			return err
+		}
 	}
 	file, err := library.root.OpenFile(job.partPath(), flags, 0600)
 	if err != nil {
@@ -301,22 +345,18 @@ func (a *app) storeSiteVideo(ctx context.Context, job *siteVideoJob, target *url
 	if flags&os.O_TRUNC != 0 {
 		job.Bytes = 0
 		job.Name = video.name
-		job.Total = max(0, video.response.ContentLength)
+		job.Total = total
 		job.MediaURL = video.response.Request.URL.String()
 		job.ETag = strongVideoETag(video.response)
 		job.Width, job.Height = video.width, video.height
+		job.Quality = video.quality
 		_, job.DirectPreview = videoPreviewOptions(job.Name, 1)
 	}
 	if err := library.save(*job); err != nil {
 		return errors.New("无法保存视频任务")
 	}
-	if job.Total > job.Bytes {
-		if err := a.reserveSiteVideoSpace(ctx, uint64(job.Total-job.Bytes)); err != nil {
-			return err
-		}
-	}
 	copyErr := a.copySiteVideo(ctx, file, source, job)
-	if copyErr != nil && ctx.Err() == nil {
+	if copyErr != nil && ctx.Err() == nil && !siteVideoRetryable(copyErr) {
 		return copyErr
 	}
 	syncErr := file.Sync()
@@ -331,6 +371,7 @@ func (library *siteVideoLibrary) complete(job *siteVideoJob) error {
 		return errors.New("无法保存视频文件")
 	}
 	job.State = "done"
+	job.Error = ""
 	job.Total = job.Bytes
 	job.SourceURL, job.MediaURL, job.ETag = "", "", ""
 	if err := library.save(*job); err != nil {
@@ -342,7 +383,7 @@ func (library *siteVideoLibrary) complete(job *siteVideoJob) error {
 func (a *app) reserveSiteVideoSpace(ctx context.Context, needed uint64) error {
 	a.diskMu.Lock()
 	defer a.diskMu.Unlock()
-	tasks, err := a.downloadTasks(ctx)
+	tasks, err := a.diskDownloadTasks(ctx)
 	if err != nil {
 		return errors.New("无法检查下载任务占用的磁盘空间")
 	}
@@ -395,12 +436,12 @@ func (a *app) copySiteVideo(ctx context.Context, file *os.File, source io.Reader
 		}
 		if errors.Is(readErr, io.EOF) {
 			if job.Total > 0 && job.Bytes != job.Total {
-				return errors.New("视频传输中断，请重新提交网址")
+				return errVideoInterrupted
 			}
 			return nil
 		}
 		if readErr != nil {
-			return errors.New("视频传输中断，请重新提交网址")
+			return errVideoInterrupted
 		}
 	}
 }
@@ -488,6 +529,7 @@ func (a *app) resumeSiteVideo(w http.ResponseWriter, job siteVideoJob) {
 		return
 	}
 	job.State = "running"
+	job.Error = ""
 	if err := library.save(job); err != nil {
 		apiError(w, http.StatusInternalServerError, "无法保存视频任务")
 		return

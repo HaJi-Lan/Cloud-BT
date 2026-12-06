@@ -1,9 +1,14 @@
 package main
 
 import (
+	"os"
 	"syscall"
 	"unsafe"
 )
+
+const supportsAllocationCheck = false
+
+func allocatedDownloadFile(*os.Root, string, uint64) uint64 { return 0 }
 
 var getDiskFreeSpace = syscall.NewLazyDLL("kernel32.dll").NewProc("GetDiskFreeSpaceExW")
 

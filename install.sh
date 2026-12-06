@@ -454,6 +454,94 @@ wait_for_https() {
   die "HTTPS 尚未通过检查。请检查 $domain 的 DNS 和公网 TCP 80、443，再查看 HTTPS 服务日志。"
 }
 
+snapshot_installation() {
+  local file unit
+  upgrade_files=("$panel_binary" "$manager_script" "$conf/web.env" "$https_conf/Caddyfile")
+  upgrade_services=(cloud-bt-engine.service cloud-bt.service "$https_unit")
+  upgrade_mounts=("$mount_unit" "$https_mount_unit")
+  upgrade_units=("${upgrade_services[@]}" "${upgrade_mounts[@]}")
+  for unit in "${upgrade_units[@]}"; do
+    upgrade_files+=("$unit_dir/$unit")
+    if systemctl is-active --quiet "$unit"; then upgrade_active[$unit]=yes; fi
+    if systemctl is-enabled --quiet "$unit"; then upgrade_enabled[$unit]=yes; fi
+  done
+  mkdir -m 0700 -- "$temp_dir/previous"
+  for file in "${upgrade_files[@]}"; do
+    if [[ -e $file || -L $file ]]; then
+      (cd / && cp -a --parents -- "${file#/}" "$temp_dir/previous/")
+    fi
+  done
+}
+
+rollback_installation() {
+  local file unit backup failed=0
+  for unit in "$https_unit" cloud-bt.service cloud-bt-engine.service; do
+    if systemctl is-active --quiet "$unit" || systemctl is-failed --quiet "$unit"; then
+      systemctl stop "$unit" || failed=1
+    fi
+    if [[ -f $unit_dir/$unit ]]; then systemctl disable "$unit" || failed=1; fi
+  done
+  for unit in "${upgrade_mounts[@]}"; do
+    if [[ ${upgrade_active[$unit]-} != yes ]] && systemctl is-active --quiet "$unit"; then
+      systemctl stop "$unit" || failed=1
+    fi
+  done
+  if [[ $upgrade_moved_downloads == yes ]]; then
+    if mountpoint -q -- "$service_download_dir" ||
+      { [[ -d $service_download_dir ]] && ! rmdir -- "$service_download_dir"; } ||
+      ! mv -T -- "$download_dir" "$service_download_dir"; then
+      printf '无法恢复旧下载目录。文件位于 %s。\n' "$download_dir" >&2
+      failed=1
+    fi
+  fi
+  if [[ -f $temp_dir/settings.previous ]]; then
+    cp -a -- "$temp_dir/settings.previous" "$state/transmission/settings.json" || failed=1
+  fi
+  for file in "${upgrade_files[@]}"; do
+    backup="$temp_dir/previous$file"
+    if [[ -e $backup || -L $backup ]]; then
+      rm -f -- "$file" && cp -a -- "$backup" "$file" || failed=1
+    else
+      rm -f -- "$file" || failed=1
+    fi
+  done
+  systemctl daemon-reload || failed=1
+  for unit in "${upgrade_units[@]}"; do
+    if [[ ${upgrade_enabled[$unit]-} == yes ]]; then systemctl enable "$unit" || failed=1; fi
+    if [[ ${upgrade_active[$unit]-} == yes ]]; then systemctl start "$unit" || failed=1; fi
+  done
+  if [[ ${upgrade_active[cloud-bt.service]-} == yes ]]; then
+    local old_port
+    old_port=$(sed -n 's/^Environment=CLOUDBT_PORT=//p' "$unit_dir/cloud-bt.service")
+    if [[ -z $old_port ]]; then
+      failed=1
+    else
+      # Credential parsing can call die, so isolate the health check.
+      (write_panel_auth && wait_for_panel "$old_port") || failed=1
+    fi
+  fi
+  if [[ ${upgrade_active[$https_unit]-} == yes ]]; then
+    local domain
+    domain=$(current_domain)
+    if [[ -z $domain ]] || ! (wait_for_https); then failed=1; fi
+  fi
+  if ((failed)); then
+    printf 'Cloud BT 回滚未完全成功。继续排查时可使用备份 %s。\n' "$temp_dir" >&2
+    return 1
+  fi
+  printf '已恢复原 Cloud BT 服务配置。APT 软件包升级已保留。\n' >&2
+}
+
+finish_installation() {
+  local status=$1
+  trap - EXIT INT TERM
+  if ((status)) && [[ $upgrade_rollback == yes ]]; then
+    rollback_installation || exit "$status"
+  fi
+  rm -rf -- "$temp_dir"
+  exit "$status"
+}
+
 restart_cloud_bt() {
   [[ -f $unit_dir/cloud-bt.service && -f $unit_dir/cloud-bt-engine.service ]] || die '请先安装 Cloud BT。'
   local unit services=(cloud-bt-engine.service cloud-bt.service)
@@ -559,12 +647,17 @@ install_cloud_bt() {
     print_panel_credentials > "$temp_dir/web.env"
     printf 'CLOUDBT_RPC_PASSWORD=%s\n' "$rpc_password" >> "$temp_dir/web.env"
   fi
-  if [[ -x $panel_binary && -f $unit_dir/cloud-bt.service ]]; then
-    cp -- "$panel_binary" "$temp_dir/cloud-bt.previous"
-  fi
   select_transmission_engine
   install_archive_tool
   prepare_panel_build
+
+  if [[ -x $panel_binary && -f $unit_dir/cloud-bt.service ]]; then
+    snapshot_installation
+    upgrade_rollback=yes
+    trap 'finish_installation $?' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+  fi
 
   if ! id cloud-bt >/dev/null 2>&1; then
     useradd --system --user-group --home-dir "$state" --shell /usr/sbin/nologin cloud-bt
@@ -703,6 +796,7 @@ EOF
         fi
         die "无法将旧下载目录迁移到 $download_dir，请检查目标目录及剩余磁盘空间。"
       fi
+      upgrade_moved_downloads=yes
     fi
     install -d -m 0750 -o cloud-bt -g cloud-bt "$download_dir"
     install -d -m 0755 -o root -g root "$service_download_dir"
@@ -718,9 +812,6 @@ EOF
   install -d -m 0755 /usr/local/bin
   local engine_action=start
   if ! cmp -s "$temp_dir/cloud-bt-engine.service" "$unit_dir/cloud-bt-engine.service"; then
-    if [[ -f $unit_dir/cloud-bt-engine.service ]]; then
-      cp -- "$unit_dir/cloud-bt-engine.service" "$temp_dir/engine.previous"
-    fi
     engine_action=restart
   elif [[ $updating == true ]]; then
     engine_action=restart
@@ -736,6 +827,9 @@ EOF
     if systemctl is-active --quiet cloud-bt-engine.service; then
       systemctl stop cloud-bt-engine.service
     fi
+    if [[ $upgrade_rollback == yes ]]; then
+      cp -a -- "$state/transmission/settings.json" "$temp_dir/settings.previous"
+    fi
     jq '.preallocation = 2' "$state/transmission/settings.json" > "$temp_dir/settings-preallocation.json"
     install -m 0600 -o cloud-bt -g cloud-bt "$temp_dir/settings-preallocation.json" "$state/transmission/settings.json"
   fi
@@ -743,16 +837,6 @@ EOF
     ! deploy_panel_binary "$temp_dir/cloud-bt" ||
     ! systemctl restart cloud-bt.service || ! wait_for_panel "$web_port"; then
     journalctl -u cloud-bt -u cloud-bt-engine -n 25 --no-pager >&2 || true
-    if [[ -f $temp_dir/engine.previous ]]; then
-      install -m 0644 "$temp_dir/engine.previous" "$unit_dir/cloud-bt-engine.service"
-      systemctl daemon-reload
-      systemctl restart cloud-bt-engine.service || true
-    fi
-    if [[ -f $temp_dir/cloud-bt.previous ]] &&
-      deploy_panel_binary "$temp_dir/cloud-bt.previous" &&
-      systemctl restart cloud-bt.service && wait_for_panel "$web_port"; then
-      die '新版组件未通过检查，已恢复原面板。APT 软件包已更新。'
-    fi
     die '服务未通过启动检查，请根据日志排查。'
   fi
 
@@ -766,11 +850,13 @@ EOF
     if ! install -m 0755 -- "$source_dir/install.sh" "$staged_manager" ||
       ! mv -fT -- "$staged_manager" "$manager_script"; then
       rm -f -- "$staged_manager"
-      die '服务组件已更新，但无法更新管理脚本。'
+      die '无法更新管理脚本。'
     fi
+    upgrade_rollback=no
     printf '\nCloud BT 全部组件已更新。管理脚本位于 %s。\n' "$manager_script"
     return
   fi
+  upgrade_rollback=no
   printf '\nCloud BT 已启动。\n'
   printf '面板账号：%s\n' "$web_username"
   if [[ $show_password == true ]]; then
@@ -784,6 +870,10 @@ EOF
     printf '保持 SSH 连接，浏览器打开 http://127.0.0.1:%s/ 。\n' "$web_port"
   fi
 }
+
+upgrade_rollback=no
+upgrade_moved_downloads=no
+declare -A upgrade_active=() upgrade_enabled=()
 
 action=${1-}
 if [[ -z $action ]]; then

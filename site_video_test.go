@@ -258,8 +258,61 @@ func TestWebsiteVideoChoosesActualResolution(t *testing.T) {
 	}
 }
 
+func TestMatroskaVideoDimensions(t *testing.T) {
+	// EBML header, unknown-length Segment, Tracks, a video TrackEntry and its Video element.
+	webm := []byte{
+		0x1a, 0x45, 0xdf, 0xa3, 0x87, 0x42, 0x82, 0x84, 'w', 'e', 'b', 'm',
+		0x18, 0x53, 0x80, 0x67, 0xff,
+		0x16, 0x54, 0xae, 0x6b, 0x8f,
+		0xae, 0x8d, 0x83, 0x81, 0x01, 0xe0, 0x88,
+		0xb0, 0x82, 0x0f, 0x00, 0xba, 0x82, 0x08, 0x70,
+	}
+	if w, h := matroskaDimensions(webm); w != 3840 || h != 2160 {
+		t.Fatalf("dimensions = %d × %d", w, h)
+	}
+	for length := range len(webm) {
+		if w, h := matroskaDimensions(webm[:length]); w != 0 || h != 0 {
+			t.Fatalf("truncated metadata (%d bytes) produced %d × %d", length, w, h)
+		}
+	}
+}
+
+func TestVideoProbeTimeoutKeepsPlayableCandidate(t *testing.T) {
+	media := testMP4(1920, 1080, true)
+	stalled, played := make(chan struct{}), make(chan struct{})
+	client := &http.Client{Transport: videoTestTransport(func(request *http.Request) (*http.Response, error) {
+		if request.URL.Path == "/slow" {
+			close(stalled)
+			<-request.Context().Done()
+			return nil, request.Context().Err()
+		}
+		select {
+		case <-stalled:
+		case <-request.Context().Done():
+			return nil, request.Context().Err()
+		}
+		close(played)
+		w := httptest.NewRecorder()
+		http.ServeContent(w, request, "valid.mp4", time.Time{}, bytes.NewReader(media))
+		response := w.Result()
+		response.Request = request
+		return response, nil
+	})}
+	slow, _ := parseVideoURL("https://media.example/slow")
+	valid, _ := parseVideoURL("https://media.example/valid.mp4")
+	video, err := probeVideoLinks(context.Background(), client, []videoCandidate{{slow, 2160}, {valid, 1080}}, "", 150*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer video.response.Body.Close()
+	if video.width != 1920 || video.response.Request.Context().Err() != nil {
+		t.Fatal("the selected video lost its download context")
+	}
+	<-played
+}
+
 func TestWebsiteVideoPauseResumeCancel(t *testing.T) {
-	for _, mode := range []string{"resume", "restart", "cancel", "cancel paused"} {
+	for _, mode := range []string{"resume", "restart", "cancel", "cancel paused", "automatic retry", "retry exhaustion"} {
 		t.Run(mode, func(t *testing.T) {
 			media := testMP4(1920, 1080, true)
 			half := int64(len(media) / 2)
@@ -268,12 +321,19 @@ func TestWebsiteVideoPauseResumeCancel(t *testing.T) {
 			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("ETag", `"test-video"`)
 				if rangeHeader := r.Header.Get("Range"); rangeHeader != "" {
-					rangeRequests <- rangeHeader
+					select {
+					case rangeRequests <- rangeHeader:
+					default:
+					}
 					if r.Header.Get("If-Range") != `"test-video"` {
 						t.Error("resume omitted If-Range")
 					}
 					if mode == "restart" {
 						r.Header.Del("Range")
+					}
+					if mode == "retry exhaustion" {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
 					}
 					if mode != "restart" && rangeHeader == fmt.Sprintf("bytes=%d-", half) {
 						http.ServeContent(w, r, "clip.mp4", time.Time{}, bytes.NewReader(media))
@@ -285,7 +345,9 @@ func TestWebsiteVideoPauseResumeCancel(t *testing.T) {
 				if !sentFirst.Swap(true) {
 					w.Write(media[:half])
 					w.(http.Flusher).Flush()
-					<-r.Context().Done()
+					if mode != "automatic retry" && mode != "retry exhaustion" {
+						<-r.Context().Done()
+					}
 					return
 				}
 				w.Write(media)
@@ -344,6 +406,26 @@ func TestWebsiteVideoPauseResumeCancel(t *testing.T) {
 				t.Fatalf("submitted task: %v %s", err, w.Body.String())
 			}
 			part := filepath.Join(dir, siteVideoDirectory, job.partPath())
+			path := "/api/videos/" + job.ID
+			if mode == "automatic retry" || mode == "retry exhaustion" {
+				a.siteVideos.work.Wait()
+				select {
+				case got := <-rangeRequests:
+					if got != fmt.Sprintf("bytes=%d-", half) {
+						t.Fatalf("automatic resume range = %s", got)
+					}
+				default:
+					t.Fatal("automatic retry did not request a range")
+				}
+				if mode == "automatic retry" {
+					if w := request("GET", path+"/download", "", http.StatusOK); !bytes.Equal(w.Body.Bytes(), media) {
+						t.Fatal("automatically resumed media differs")
+					}
+				} else if job := a.siteVideos.jobs[job.ID]; job.State != "paused" || job.Bytes != half || job.Error == "" {
+					t.Fatalf("retry exhaustion lost progress: %#v", job)
+				}
+				return
+			}
 			for deadline := time.Now().Add(5 * time.Second); ; {
 				if info, err := os.Stat(part); err == nil && info.Size() == half {
 					break
@@ -353,7 +435,6 @@ func TestWebsiteVideoPauseResumeCancel(t *testing.T) {
 				}
 				time.Sleep(10 * time.Millisecond)
 			}
-			path := "/api/videos/" + job.ID
 			if mode != "cancel" {
 				w = request("POST", path+"/pause", "", http.StatusOK)
 				if err := json.Unmarshal(w.Body.Bytes(), &job); err != nil || job.State != "paused" || job.Bytes != half || a.siteVideoSpace != 0 {
