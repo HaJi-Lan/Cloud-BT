@@ -198,6 +198,10 @@ func (a *app) checkDownloadSpace(tasks []downloadTask, except string, needed uin
 		return errDiskFull
 	}
 	available := space.Available - buffer - a.archiveSpace
+	if a.siteVideoSpace > available {
+		return errDiskFull
+	}
+	available -= a.siteVideoSpace
 	for _, task := range tasks {
 		if task.Hash == except || task.Directory != a.downloadDir || task.Status == 0 || task.Metadata < 1 {
 			continue

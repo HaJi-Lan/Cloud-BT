@@ -32,6 +32,7 @@ import (
 )
 
 // Install frontend dependencies with npm --prefix web ci before regenerating.
+//
 //go:generate npm --prefix web run build
 //go:embed web/dist
 var assets embed.FS
@@ -41,29 +42,31 @@ const maxTorrentSize = 8 << 20
 var topicPattern = regexp.MustCompile(`(?i)^(urn:btih:([a-f0-9]{40}|[a-z2-7]{32})|urn:btmh:1220[a-f0-9]{64})$`)
 
 type app struct {
-	rpc          *transmission
-	downloadDir  string
-	downloadRoot *os.Root
-	passwordHash [sha256.Size]byte
-	username     string
-	trackerFile  string
-	trackerMu    sync.Mutex
-	refreshMu    sync.Mutex
-	transferMu   sync.Mutex
-	feedClient   *http.Client
-	portZone     *time.Location
-	ffmpeg       string
-	ffprobe      string
-	videoSlots   chan struct{}
-	archiveTool  string
-	taskDataMu   sync.Mutex
-	diskMu       sync.Mutex
-	archiveSpace uint64
-	metadataPath string
-	archiveMu    sync.Mutex
-	archiveJob   archiveJob
-	archiveWG    sync.WaitGroup
-	archiveCtx   context.Context
+	rpc            *transmission
+	downloadDir    string
+	downloadRoot   *os.Root
+	passwordHash   [sha256.Size]byte
+	username       string
+	trackerFile    string
+	trackerMu      sync.Mutex
+	refreshMu      sync.Mutex
+	transferMu     sync.Mutex
+	feedClient     *http.Client
+	portZone       *time.Location
+	ffmpeg         string
+	ffprobe        string
+	videoSlots     chan struct{}
+	archiveTool    string
+	taskDataMu     sync.Mutex
+	diskMu         sync.Mutex
+	archiveSpace   uint64
+	siteVideoSpace uint64
+	siteVideos     *siteVideoLibrary
+	metadataPath   string
+	archiveMu      sync.Mutex
+	archiveJob     archiveJob
+	archiveWG      sync.WaitGroup
+	archiveCtx     context.Context
 }
 
 type torrent struct {
@@ -146,9 +149,18 @@ func run() error {
 		archiveCtx:   ctx,
 	}
 	service.metadataPath = filepath.Join(filepath.Dir(service.trackerFile), "magnet-metadata")
+	service.siteVideos, err = openSiteVideoLibrary(root)
+	if err != nil {
+		log.Printf("open website video library: %v", err)
+	} else {
+		defer service.siteVideos.root.Close()
+	}
 	defer func() {
 		stop()
 		service.archiveWG.Wait()
+		if service.siteVideos != nil {
+			service.siteVideos.work.Wait()
+		}
 	}()
 	server := &http.Server{
 		Addr:              "127.0.0.1:" + webPort,
@@ -221,6 +233,11 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("POST /api/transfer", a.saveTransferSettings)
 	mux.HandleFunc("GET /api/peer-port", a.getPeerPort)
 	mux.HandleFunc("GET /api/disk-space", a.getDiskSpace)
+	mux.HandleFunc("GET /api/videos", a.listSiteVideos)
+	mux.HandleFunc("POST /api/videos", a.addSiteVideo)
+	mux.HandleFunc("POST /api/videos/{id}/remove", a.removeSiteVideo)
+	mux.HandleFunc("GET /api/videos/{id}/preview", a.serveSiteVideo)
+	mux.HandleFunc("GET /api/videos/{id}/download", a.serveSiteVideo)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")

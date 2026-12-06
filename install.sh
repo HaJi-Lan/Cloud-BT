@@ -664,7 +664,7 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-ReadWritePaths=$state/panel $service_download_dir/解压
+ReadWritePaths=$state/panel $service_download_dir/解压 $service_download_dir/视频解析
 
 [Install]
 WantedBy=multi-user.target
@@ -711,6 +711,9 @@ EOF
   [[ ! -L $download_dir/解压 && ( ! -e $download_dir/解压 || -d $download_dir/解压 ) ]] ||
     die "$download_dir/解压 必须是普通目录。"
   install -d -m 0750 -o cloud-bt -g cloud-bt "$download_dir/解压"
+  [[ ! -L $download_dir/视频解析 && ( ! -e $download_dir/视频解析 || -d $download_dir/视频解析 ) ]] ||
+    die "$download_dir/视频解析 必须是普通目录。"
+  install -d -m 0750 -o cloud-bt -g cloud-bt "$download_dir/视频解析"
 
   install -d -m 0755 /usr/local/bin
   local engine_action=start

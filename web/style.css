@@ -266,6 +266,8 @@ progress::-moz-progress-bar { border-radius: 1rem; background: var(--accent); }
 .task-actions { flex-wrap: wrap; }
 .task-actions button { min-height: 2.25rem; }
 .task-metrics { gap: .25rem .85rem; font-variant-numeric: tabular-nums; }
+#video-source-help, .site-video-meta { margin-top: .35rem; }
+.site-video-meta { overflow-wrap: anywhere; }
 .task-body > .error { margin-top: .4rem; }
 .detail, .error, .file { line-height: 1.5; font-size: .875rem; }
 .detail, #empty, #file-task { color: var(--muted); }
@@ -277,7 +279,7 @@ progress::-moz-progress-bar { border-radius: 1rem; background: var(--accent); }
   text-align: center;
   font-size: .875rem;
 }
-#empty, #notice, #file-task { margin-top: .85rem; }
+#empty, #notice, #file-task, .site-video-feedback { margin-top: .85rem; }
 #notice:not(.error) { color: var(--success); }
 #file-task { overflow-wrap: anywhere; }
 .file {

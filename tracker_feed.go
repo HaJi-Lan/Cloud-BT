@@ -38,7 +38,7 @@ func parseTrackerSource(text string) (*url.URL, error) {
 
 func newTrackerFeedClient() *http.Client {
 	transport := &http.Transport{
-		DialContext:           dialTrackerSource,
+		DialContext:           dialPublicSource,
 		IdleConnTimeout:       30 * time.Second,
 		TLSHandshakeTimeout:   5 * time.Second,
 		ResponseHeaderTimeout: 6 * time.Second,
@@ -81,7 +81,7 @@ func publicFeedAddress(address netip.Addr) bool {
 	return true
 }
 
-func dialTrackerSource(ctx context.Context, network, address string) (net.Conn, error) {
+func dialPublicSource(ctx context.Context, network, address string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(address)
 	if err != nil {
 		return nil, err

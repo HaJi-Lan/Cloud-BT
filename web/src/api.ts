@@ -17,6 +17,16 @@ export interface VideoFile {
   directPreview?: boolean
 }
 
+export interface SiteVideo extends VideoFile {
+  id: string
+  source: string
+  bytes: number
+  total?: number
+  state: 'running' | 'done' | 'failed'
+  error?: string
+  created: string
+}
+
 export interface TaskFile extends VideoFile {
   length: number
   bytesCompleted: number
