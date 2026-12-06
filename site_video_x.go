@@ -48,7 +48,7 @@ type xVideoVariant struct {
 	Bitrate int    `json:"bitrate"`
 }
 
-func xVideoLinks(ctx context.Context, client *http.Client, id uint64, index int) ([]*url.URL, error) {
+func xVideoLinks(ctx context.Context, client *http.Client, id uint64, index int) ([]videoCandidate, error) {
 	endpoint := url.URL{Scheme: "https", Host: "cdn.syndication.twimg.com", Path: "/tweet-result",
 		RawQuery: url.Values{"id": {strconv.FormatUint(id, 10)}, "lang": {"en"}, "token": {xEmbedToken(id)}}.Encode()}
 	response, err := requestVideoSource(ctx, client, &endpoint, "application/json", "")
@@ -105,7 +105,7 @@ func xVideoLinks(ctx context.Context, client *http.Client, id uint64, index int)
 			return 0
 		}
 	})
-	var links []*url.URL
+	var links []videoCandidate
 	hasPlaylist := false
 	for _, variant := range variants {
 		target, err := parseVideoURL(variant.URL)
@@ -114,7 +114,7 @@ func xVideoLinks(ctx context.Context, client *http.Client, id uint64, index int)
 		}
 		switch strings.ToLower(variant.Type) {
 		case "video/mp4":
-			links = append(links, target)
+			links = append(links, videoCandidate{target, urlVideoQuality(target)})
 		case "application/x-mpegurl", "application/vnd.apple.mpegurl":
 			hasPlaylist = true
 		}

@@ -235,7 +235,7 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("GET /api/disk-space", a.getDiskSpace)
 	mux.HandleFunc("GET /api/videos", a.listSiteVideos)
 	mux.HandleFunc("POST /api/videos", a.addSiteVideo)
-	mux.HandleFunc("POST /api/videos/{id}/remove", a.removeSiteVideo)
+	mux.HandleFunc("POST /api/videos/{id}/{action}", a.siteVideoAction)
 	mux.HandleFunc("GET /api/videos/{id}/preview", a.serveSiteVideo)
 	mux.HandleFunc("GET /api/videos/{id}/download", a.serveSiteVideo)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

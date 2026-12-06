@@ -5,12 +5,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"path"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -69,6 +71,18 @@ type resolvedVideo struct {
 	reader   *bufio.Reader
 	name     string
 	ext      string
+	width    int
+	height   int
+}
+
+type videoCandidate struct {
+	*url.URL
+	quality int
+}
+
+type pageVideoCandidate struct {
+	link    string
+	quality int
 }
 
 func requestVideoSource(ctx context.Context, client *http.Client, target *url.URL, accept, referer string) (*http.Response, error) {
@@ -78,6 +92,7 @@ func requestVideoSource(ctx context.Context, client *http.Client, target *url.UR
 	}
 	req.Header.Set("User-Agent", "Cloud-BT/1.0")
 	req.Header.Set("Accept", accept)
+	req.Header.Set("Accept-Encoding", "identity")
 	if referer != "" {
 		req.Header.Set("Referer", referer)
 	}
@@ -90,6 +105,43 @@ func requestVideoSource(ctx context.Context, client *http.Client, target *url.UR
 		return nil, errors.New("来源网站拒绝请求或资源已失效")
 	}
 	return response, nil
+}
+
+func strongVideoETag(response *http.Response) string {
+	tag := response.Header.Get("ETag")
+	if response.Uncompressed || !plainVideoEncoding(response) || len(tag) < 2 || tag[0] != '"' || tag[len(tag)-1] != '"' {
+		return ""
+	}
+	return tag
+}
+
+func plainVideoEncoding(response *http.Response) bool {
+	encoding := response.Header.Get("Content-Encoding")
+	return encoding == "" || strings.EqualFold(encoding, "identity")
+}
+
+func resumeVideoSource(ctx context.Context, client *http.Client, full *http.Response, job siteVideoJob) *http.Response {
+	if job.Bytes <= 0 || job.Bytes >= job.Total || job.Total != full.ContentLength ||
+		job.MediaURL != full.Request.URL.String() || job.ETag == "" || job.ETag != strongVideoETag(full) {
+		return nil
+	}
+	req := full.Request.Clone(ctx)
+	req.Header.Set("Accept-Encoding", "identity")
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-", job.Bytes))
+	req.Header.Set("If-Range", job.ETag)
+	response, err := client.Do(req)
+	if err != nil {
+		return nil
+	}
+	expectedRange := fmt.Sprintf("bytes %d-%d/%d", job.Bytes, job.Total-1, job.Total)
+	if response.StatusCode == http.StatusPartialContent && response.Request.URL.String() == job.MediaURL &&
+		response.Header.Get("Content-Range") == expectedRange &&
+		(response.ContentLength == -1 || response.ContentLength == job.Total-job.Bytes) &&
+		plainVideoEncoding(response) && (response.Header.Get("ETag") == "" || response.Header.Get("ETag") == job.ETag) {
+		return response
+	}
+	response.Body.Close()
+	return nil
 }
 
 func resolveSiteVideo(ctx context.Context, client *http.Client, target *url.URL) (*resolvedVideo, error) {
@@ -106,6 +158,7 @@ func resolveSiteVideo(ctx context.Context, client *http.Client, target *url.URL)
 	}
 	reader := bufio.NewReader(response.Body)
 	if video := identifySiteVideo(response, reader); video != nil {
+		video.width, video.height = probeSiteVideoDimensions(ctx, client, video)
 		return video, nil
 	}
 	sample, _ := reader.Peek(512)
@@ -125,26 +178,57 @@ func resolveSiteVideo(ctx context.Context, client *http.Client, target *url.URL)
 	return resolveVideoLinks(ctx, client, links, origin.String())
 }
 
-func resolveVideoLinks(ctx context.Context, client *http.Client, links []*url.URL, referer string) (*resolvedVideo, error) {
+func resolveVideoLinks(ctx context.Context, client *http.Client, links []videoCandidate, referer string) (*resolvedVideo, error) {
 	if len(links) == 0 {
 		return nil, errNoPageVideo
 	}
 	foundPlaylist := false
+	foundOversized := false
+	var best *resolvedVideo
+	bestResolution, bestLongEdge := -1, 0
 	for _, link := range links {
 		if ctx.Err() != nil {
+			if best != nil {
+				best.response.Body.Close()
+			}
 			return nil, ctx.Err()
 		}
-		response, err := requestVideoSource(ctx, client, link, videoSourceAccept, referer)
+		response, err := requestVideoSource(ctx, client, link.URL, videoSourceAccept, referer)
 		if err != nil {
 			continue
 		}
 		reader := bufio.NewReader(response.Body)
 		if video := identifySiteVideo(response, reader); video != nil {
-			return video, nil
+			if response.ContentLength > maxSiteVideoSize {
+				foundOversized = true
+				response.Body.Close()
+				continue
+			}
+			video.width, video.height = probeSiteVideoDimensions(ctx, client, video)
+			resolution, longEdge := link.quality, 0
+			if video.height > 0 && video.width > 0 {
+				resolution = min(video.width, video.height)
+				longEdge = max(video.width, video.height)
+			}
+			if resolution > bestResolution || (resolution == bestResolution && longEdge > bestLongEdge) {
+				if best != nil {
+					best.response.Body.Close()
+				}
+				best, bestResolution, bestLongEdge = video, resolution, longEdge
+				continue
+			}
+			response.Body.Close()
+			continue
 		}
 		sample, _ := reader.Peek(512)
 		foundPlaylist = foundPlaylist || isVideoPlaylist(sample)
 		response.Body.Close()
+	}
+	if best != nil {
+		return best, nil
+	}
+	if foundOversized {
+		return nil, errSiteVideoTooLarge
 	}
 	if foundPlaylist {
 		return nil, errVideoPlaylist
@@ -156,9 +240,9 @@ func isVideoPlaylist(sample []byte) bool {
 	return bytes.HasPrefix(bytes.TrimSpace(sample), []byte("#EXTM3U"))
 }
 
-func pageVideoLinks(reader io.Reader, page *url.URL) []*url.URL {
+func pageVideoLinks(reader io.Reader, page *url.URL) []videoCandidate {
 	tokenizer := html.NewTokenizer(reader)
-	var candidates, scriptCandidates []string
+	var candidates, scriptCandidates []pageVideoCandidate
 	inVideo := false
 	var scriptType string
 	base := page
@@ -211,7 +295,7 @@ func pageVideoLinks(reader io.Reader, page *url.URL) []*url.URL {
 			switch strings.ToLower(key) {
 			case "og:video", "og:video:url", "og:video:secure_url", "twitter:player:stream":
 				if content := htmlAttr(tag, "content"); content != "" {
-					candidates = append(candidates, content)
+					candidates = append(candidates, pageVideoCandidate{link: content})
 				}
 			}
 		case "base":
@@ -227,32 +311,48 @@ func pageVideoLinks(reader io.Reader, page *url.URL) []*url.URL {
 			}
 		}
 	}
-	seen := map[string]bool{page.String(): true}
-	var links []*url.URL
+	seen := make(map[string]int)
+	var links []videoCandidate
 	for _, candidate := range append(candidates, scriptCandidates...) {
-		if candidate == "" || len(candidate) > 4096 {
+		if candidate.link == "" || len(candidate.link) > 4096 {
 			continue
 		}
-		resolved, err := base.Parse(candidate)
+		resolved, err := base.Parse(candidate.link)
 		if err != nil {
 			continue
 		}
 		link, err := parseVideoURL(resolved.String())
-		if err == nil && !seen[link.String()] {
-			links = append(links, link)
-			seen[link.String()] = true
-			if len(links) == 16 {
-				break
-			}
+		if err != nil || link.String() == page.String() {
+			continue
 		}
+		quality := candidate.quality
+		if quality == 0 {
+			quality = urlVideoQuality(link)
+		}
+		if index, ok := seen[link.String()]; ok {
+			links[index].quality = max(links[index].quality, quality)
+		} else {
+			seen[link.String()] = len(links)
+			links = append(links, videoCandidate{link, quality})
+		}
+	}
+	if len(links) > 16 {
+		slices.SortStableFunc(links, func(a, b videoCandidate) int { return b.quality - a.quality })
+		links = links[:16]
 	}
 	return links
 }
 
-func appendVideoTagLinks(candidates []string, tag html.Token) []string {
+func appendVideoTagLinks(candidates []pageVideoCandidate, tag html.Token) []pageVideoCandidate {
+	quality := 0
+	for _, key := range []string{"data-height", "height", "data-res", "data-resolution", "res", "data-quality", "quality", "label", "size"} {
+		if quality = videoQuality(htmlAttr(tag, key)); quality > 0 {
+			break
+		}
+	}
 	for _, attribute := range []string{"src", "data-src"} {
 		if source := htmlAttr(tag, attribute); source != "" {
-			candidates = append(candidates, source)
+			candidates = append(candidates, pageVideoCandidate{source, quality})
 		}
 	}
 	return candidates

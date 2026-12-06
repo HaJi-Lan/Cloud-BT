@@ -11,11 +11,11 @@ import (
 var (
 	playerConfigPattern = regexp.MustCompile(`\bflashvars\s*=\s*\{`)
 	playerObjectTokens  = regexp.MustCompile(`(?s)"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|/\*.*?\*/|//[^\r\n]*|[{}]`)
-	playerVideoPattern  = regexp.MustCompile(`(?:^|,)\s*["']?(video_url|video_alt_url[0-9]*)["']?\s*:\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)')`)
+	playerVideoPattern  = regexp.MustCompile(`(?:^|,)\s*["']?(video_url|video_alt_url[0-9]*)(_(?:text|label|quality|height))?["']?\s*:\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|([0-9]{3,4})\b)`)
 	playerEscapePattern = regexp.MustCompile(`\\(?:[/\\"']|x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4})`)
 )
 
-func scriptVideoLinks(scriptType string, script []byte) []string {
+func scriptVideoLinks(scriptType string, script []byte) []pageVideoCandidate {
 	if scriptType == "json-ld" {
 		var document any
 		if json.Unmarshal(script, &document) != nil {
@@ -24,13 +24,24 @@ func scriptVideoLinks(scriptType string, script []byte) []string {
 		return videoObjectLinks(document, 0)
 	}
 
-	var primary, alternatives []string
+	var primary, alternatives []pageVideoCandidate
 	for _, start := range playerConfigPattern.FindAllIndex(script, 4) {
 		config := playerConfigBody(script[start[1]:])
-		for _, field := range playerVideoPattern.FindAllSubmatch(config, 16) {
-			value := field[2]
+		fields := playerVideoPattern.FindAllSubmatch(config, 32)
+		qualities := make(map[string]int)
+		for _, field := range fields {
+			if len(field[2]) != 0 {
+				key := string(field[1])
+				qualities[key] = max(qualities[key], videoQuality(string(field[3])+string(field[4])+string(field[5])))
+			}
+		}
+		for _, field := range fields {
+			if len(field[2]) != 0 {
+				continue
+			}
+			value := field[3]
 			if len(value) == 0 {
-				value = field[3]
+				value = field[4]
 			}
 			if len(value) == 0 || len(value) > 4096 {
 				continue
@@ -46,10 +57,12 @@ func scriptVideoLinks(scriptType string, script []byte) []string {
 				return escape
 			})
 			link = strings.ReplaceAll(link, "&amp;", "&")
-			if string(field[1]) == "video_url" {
-				primary = append(primary, link)
+			key := string(field[1])
+			candidate := pageVideoCandidate{link, qualities[key]}
+			if key == "video_url" {
+				primary = append(primary, candidate)
 			} else {
-				alternatives = append(alternatives, link)
+				alternatives = append(alternatives, candidate)
 			}
 		}
 	}
@@ -73,11 +86,11 @@ func playerConfigBody(script []byte) []byte {
 	return nil
 }
 
-func videoObjectLinks(node any, depth int) []string {
+func videoObjectLinks(node any, depth int) []pageVideoCandidate {
 	if depth == 12 {
 		return nil
 	}
-	var links []string
+	var links []pageVideoCandidate
 	switch node := node.(type) {
 	case []any:
 		for _, child := range node {
@@ -89,7 +102,16 @@ func videoObjectLinks(node any, depth int) []string {
 	case map[string]any:
 		if schemaVideoObject(node["@type"]) {
 			if link, ok := node["contentUrl"].(string); ok && link != "" {
-				links = append(links, link)
+				var quality int
+				switch height := node["height"].(type) {
+				case string:
+					quality = videoQuality(height)
+				case float64:
+					if height >= 144 && height <= 16384 {
+						quality = int(height)
+					}
+				}
+				links = append(links, pageVideoCandidate{link, quality})
 			}
 		}
 		for _, key := range []string{"@graph", "mainEntity", "video"} {

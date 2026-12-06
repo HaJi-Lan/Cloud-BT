@@ -14,7 +14,7 @@ const previewing = ref('')
 const loadError = ref('')
 const actionError = ref('')
 const running = computed(() => jobs.value.some(job => job.state === 'running'))
-const statuses = { running: '处理中', done: '已完成', failed: '失败' }
+const statuses = { running: '处理中', paused: '已暂停', done: '已完成', failed: '失败' }
 let revision = 0
 
 function videoURL(job: SiteVideo, action: string) {
@@ -57,19 +57,29 @@ function play(job: SiteVideo) {
   player.value?.open(job, videoURL(job, 'preview'))
 }
 
-async function remove(job: SiteVideo) {
-  if (busy.value || !window.confirm('删除此任务及服务器上的视频文件？')) return
-  if (previewing.value === job.id) player.value?.close()
+async function control(job: SiteVideo, action: 'pause' | 'resume' | 'cancel' | 'remove') {
+  if (busy.value) return
+  if (action === 'cancel' && !window.confirm('取消此任务并清理已下载的视频片段？')) return
+  if (action === 'remove') {
+    if (!window.confirm('删除此任务及服务器上的视频文件？')) return
+    if (previewing.value === job.id) player.value?.close()
+  }
   busy.value = true
   revision++
   actionError.value = ''
   try {
-    await api<void>(videoURL(job, 'remove'), '')
-    jobs.value = jobs.value.filter(item => item.id !== job.id)
+    if (action === 'pause' || action === 'resume') {
+      const updated = await api<SiteVideo>(videoURL(job, action), '')
+      jobs.value = jobs.value.map(item => item.id === updated.id ? updated : item)
+    } else {
+      await api<void>(videoURL(job, action), '')
+      jobs.value = jobs.value.filter(item => item.id !== job.id)
+    }
   } catch (error) {
     actionError.value = errorMessage(error)
   } finally {
     busy.value = false
+    void refresh()
   }
 }
 
@@ -105,23 +115,32 @@ pollWhenVisible(refresh, () => running.value ? 1500 : 5000)
               'state-error': job.state === 'failed',
             }">{{ statuses[job.state] }}</span>
           </div>
-          <div v-if="job.state === 'running' && job.total" class="task-progress">
+          <div v-if="(job.state === 'running' || job.state === 'paused') && job.total" class="task-progress">
             <progress :max="job.total" :value="job.bytes" aria-label="视频下载进度"></progress>
             <span>{{ percent(job.bytes / job.total) }}</span>
           </div>
           <p class="task-metrics detail site-video-meta">
             <span v-if="job.name">{{ job.source }}</span>
-            <span v-if="job.bytes">{{ size(job.bytes) }}{{ job.state === 'running' && job.total ? ' / ' + size(job.total) : '' }}</span>
+            <span v-if="job.width && job.height">{{ job.width }} × {{ job.height }}</span>
+            <span v-if="job.bytes">{{ size(job.bytes) }}{{ (job.state === 'running' || job.state === 'paused') && job.total ? ' / ' + size(job.total) : '' }}</span>
             <span v-else-if="job.state === 'running'">正在读取视频来源…</span>
           </p>
           <p v-if="job.error" class="error">{{ job.error }}</p>
         </div>
-        <div v-if="job.state !== 'running'" class="task-actions">
+        <div class="task-actions">
+          <template v-if="job.state === 'running' || job.state === 'paused'">
+            <button v-if="job.state === 'running'" type="button" class="secondary" :disabled="busy"
+              @click="control(job, 'pause')">暂停</button>
+            <button v-else type="button" class="secondary" :disabled="busy || running"
+              @click="control(job, 'resume')">继续</button>
+            <button type="button" class="danger" :disabled="busy" @click="control(job, 'cancel')">取消</button>
+          </template>
           <template v-if="job.state === 'done'">
             <button type="button" class="secondary" @click="play(job)">预览</button>
             <a :href="videoURL(job, 'download')" download>下载到本地</a>
           </template>
-          <button type="button" class="danger" :disabled="busy" @click="remove(job)">删除</button>
+          <button v-if="job.state === 'done' || job.state === 'failed'" type="button" class="danger"
+            :disabled="busy" @click="control(job, 'remove')">删除</button>
         </div>
       </li>
     </ul>

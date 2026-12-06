@@ -139,7 +139,7 @@ a { color: var(--accent); text-underline-offset: .2em; }
   align-items: start;
   margin-top: 1rem;
 }
-.download-source, .task-body { min-width: 0; }
+.task-body { min-width: 0; }
 input, textarea, select, button {
   min-height: 2.625rem;
   border-radius: .5rem;
@@ -177,18 +177,26 @@ button:disabled { opacity: .56; cursor: default; }
 }
 .danger { border-color: #ecc9ce; background: #fff; color: var(--danger); }
 .danger:hover:not(:disabled) { border-color: #dd9da6; background: var(--danger-soft); }
-.selected-torrent {
+.torrent-drop {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: .65rem;
-  padding: .2rem .2rem .2rem .7rem;
-  border: 1px solid var(--control-border);
+  margin-top: .8rem;
+  padding: .55rem .65rem .55rem .85rem;
+  border: 1px dashed var(--control-border);
   border-radius: .5rem;
   background: #fff;
+  color: var(--muted);
+  font-size: .875rem;
 }
-#torrent-name { min-width: 0; overflow-wrap: anywhere; }
-#clear-torrent { min-height: 2.15rem; }
+.torrent-dragging .torrent-drop {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.download-notice { white-space: pre-line; }
 :where(input, textarea, select, summary, button, a):focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;

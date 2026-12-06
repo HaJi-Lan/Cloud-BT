@@ -22,7 +22,9 @@ export interface SiteVideo extends VideoFile {
   source: string
   bytes: number
   total?: number
-  state: 'running' | 'done' | 'failed'
+  width?: number
+  height?: number
+  state: 'running' | 'paused' | 'done' | 'failed'
   error?: string
   created: string
 }

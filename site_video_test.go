@@ -4,14 +4,19 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestWebsiteVideoDownloadsPublicPageMedia(t *testing.T) {
@@ -133,8 +138,8 @@ func TestPageVideoLinksReadsPlayerConfigAndVideoObject(t *testing.T) {
 		<video data-src="/lazy.mp4"></video>
 		<script>const flashvars = {
 			tags: { template: "literal closing brace }", count: 2 },
-			"video_alt_url": '/alternate.mp4',
-			video_url: "https:\/\/media.example\/main.mp4?x=1\u0026y=2",
+			"video_alt_url": '/alternate.mp4', video_alt_url_text: '1080p',
+			video_url: "https:\/\/media.example\/main.mp4?x=1\u0026y=2", video_url_height: 480,
 			'video_alt_url2': 'http://127.0.0.1/internal',
 		};</script>
 		<script type="application/ld+json">{"@graph":[
@@ -149,6 +154,9 @@ func TestPageVideoLinksReadsPlayerConfigAndVideoObject(t *testing.T) {
 	}
 	if strings.Join(got, ",") != "/lazy.mp4,/main.mp4?x=1&y=2,/alternate.mp4,/structured.mp4" {
 		t.Fatalf("video candidates: %v", got)
+	}
+	if links[1].quality != 480 || links[2].quality != 1080 {
+		t.Fatalf("player quality hints: %v", links)
 	}
 }
 
@@ -176,9 +184,6 @@ func TestXPublicVideoResolution(t *testing.T) {
 			]}}]}`
 			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Request: request}, nil
 		case "video.twimg.com":
-			if request.URL.Path != "/big.mp4" {
-				t.Fatalf("unexpected media URL: %s", request.URL)
-			}
 			media := []byte("\x00\x00\x00\x18ftypisom")
 			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(media)), Request: request}, nil
 		default:
@@ -192,5 +197,197 @@ func TestXPublicVideoResolution(t *testing.T) {
 	video.response.Body.Close()
 	if video.name != "big.mp4" {
 		t.Fatalf("video name: %q", video.name)
+	}
+}
+
+func testVideoAtom(name string, children ...[]byte) []byte {
+	data := make([]byte, 8)
+	copy(data[4:], name)
+	for _, child := range children {
+		data = append(data, child...)
+	}
+	binary.BigEndian.PutUint32(data, uint32(len(data)))
+	return data
+}
+
+func testMP4(width, height int, fastStart bool) []byte {
+	track := make([]byte, 84)
+	binary.BigEndian.PutUint32(track[76:], uint32(width)<<16)
+	binary.BigEndian.PutUint32(track[80:], uint32(height)<<16)
+	format := testVideoAtom("ftyp", []byte("isom"))
+	handler := testVideoAtom("hdlr", []byte("\x00\x00\x00\x00\x00\x00\x00\x00vide"))
+	movie := testVideoAtom("moov", testVideoAtom("trak", testVideoAtom("tkhd", track), testVideoAtom("mdia", handler)))
+	media := testVideoAtom("mdat", make([]byte, 8192))
+	if fastStart {
+		return bytes.Join([][]byte{format, movie, media}, nil)
+	}
+	return bytes.Join([][]byte{format, media, movie}, nil)
+}
+
+func TestWebsiteVideoChoosesActualResolution(t *testing.T) {
+	page := `<!doctype html><video src="/default.mp4" height="1080"><source src="/other.mp4" label="480p"></video>`
+	source := videoTestTransport(func(request *http.Request) (*http.Response, error) {
+		w := httptest.NewRecorder()
+		switch request.URL.Path {
+		case "/watch":
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprint(w, page)
+		case "/default.mp4":
+			http.ServeContent(w, request, "default.mp4", time.Time{}, bytes.NewReader(testMP4(854, 480, true)))
+		case "/other.mp4":
+			http.ServeContent(w, request, "other.mp4", time.Time{}, bytes.NewReader(testMP4(1920, 1080, false)))
+		default:
+			t.Fatalf("unexpected request %s", request.URL)
+		}
+		response := w.Result()
+		response.Request = request
+		return response, nil
+	})
+	target, _ := parseVideoURL("https://media.example/watch")
+	video, err := resolveSiteVideo(context.Background(), &http.Client{Transport: source}, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer video.response.Body.Close()
+	if video.name != "other.mp4" || video.width != 1920 || video.height != 1080 {
+		t.Fatalf("selected %s (%d × %d)", video.name, video.width, video.height)
+	}
+	got, err := io.ReadAll(video.reader)
+	if err != nil || !bytes.Equal(got, testMP4(1920, 1080, false)) {
+		t.Fatalf("selected file contents changed after probing: %v", err)
+	}
+}
+
+func TestWebsiteVideoPauseResumeCancel(t *testing.T) {
+	for _, mode := range []string{"resume", "restart", "cancel", "cancel paused"} {
+		t.Run(mode, func(t *testing.T) {
+			media := testMP4(1920, 1080, true)
+			half := int64(len(media) / 2)
+			var sentFirst atomic.Bool
+			rangeRequests := make(chan string, 2)
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("ETag", `"test-video"`)
+				if rangeHeader := r.Header.Get("Range"); rangeHeader != "" {
+					rangeRequests <- rangeHeader
+					if r.Header.Get("If-Range") != `"test-video"` {
+						t.Error("resume omitted If-Range")
+					}
+					if mode == "restart" {
+						r.Header.Del("Range")
+					}
+					if mode != "restart" && rangeHeader == fmt.Sprintf("bytes=%d-", half) {
+						http.ServeContent(w, r, "clip.mp4", time.Time{}, bytes.NewReader(media))
+						return
+					}
+				}
+				w.Header().Set("Content-Type", "video/mp4")
+				w.Header().Set("Content-Length", fmt.Sprint(len(media)))
+				if !sentFirst.Swap(true) {
+					w.Write(media[:half])
+					w.(http.Flusher).Flush()
+					<-r.Context().Done()
+					return
+				}
+				w.Write(media)
+			}))
+			defer origin.Close()
+			engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprint(w, `{"result":"success","arguments":{"torrents":[]}}`)
+			}))
+			defer engine.Close()
+			dir := t.TempDir()
+			root, err := os.OpenRoot(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+			ctx, stop := context.WithCancel(context.Background())
+			a := &app{rpc: newTransmission(engine.URL, "test"), downloadDir: dir, archiveCtx: ctx,
+				username: "test", passwordHash: sha256.Sum256([]byte("test"))}
+			openLibrary := func() {
+				t.Helper()
+				library, err := openSiteVideoLibrary(root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				dialer := &net.Dialer{}
+				library.client.Transport = &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					return dialer.DialContext(ctx, network, origin.Listener.Addr().String())
+				}}
+				a.siteVideos = library
+			}
+			openLibrary()
+			defer func() {
+				stop()
+				a.siteVideos.work.Wait()
+				a.siteVideos.root.Close()
+			}()
+			routes := a.routes()
+			request := func(method, path, body string, status int) *httptest.ResponseRecorder {
+				t.Helper()
+				r := httptest.NewRequest(method, path, strings.NewReader(body))
+				r.SetBasicAuth("test", "test")
+				r.Header.Set("X-Cloud-BT", "1")
+				w := httptest.NewRecorder()
+				routes.ServeHTTP(w, r)
+				if w.Code != status {
+					t.Fatalf("%s %s: %d %s", method, path, w.Code, w.Body.String())
+				}
+				if strings.Contains(w.Body.String(), "secret") {
+					t.Fatal("private source query leaked")
+				}
+				return w
+			}
+			var job siteVideoJob
+			w := request("POST", "/api/videos", "http://media.example/clip.mp4?token=secret", http.StatusAccepted)
+			if err := json.Unmarshal(w.Body.Bytes(), &job); err != nil || job.ID == "" {
+				t.Fatalf("submitted task: %v %s", err, w.Body.String())
+			}
+			part := filepath.Join(dir, siteVideoDirectory, job.partPath())
+			for deadline := time.Now().Add(5 * time.Second); ; {
+				if info, err := os.Stat(part); err == nil && info.Size() == half {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("download did not write the first half")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			path := "/api/videos/" + job.ID
+			if mode != "cancel" {
+				w = request("POST", path+"/pause", "", http.StatusOK)
+				if err := json.Unmarshal(w.Body.Bytes(), &job); err != nil || job.State != "paused" || job.Bytes != half || a.siteVideoSpace != 0 {
+					t.Fatalf("paused job: %#v (%v)", job, err)
+				}
+				a.siteVideos.work.Wait()
+				a.siteVideos.root.Close()
+				openLibrary()
+				if stored := a.siteVideos.jobs[job.ID]; stored.State != "paused" || stored.Bytes != half {
+					t.Fatalf("restored task: %#v", stored)
+				}
+			}
+			if mode == "cancel" || mode == "cancel paused" {
+				request("POST", path+"/cancel", "", http.StatusNoContent)
+				request("GET", path+"/download", "", http.StatusNotFound)
+				if _, err := os.Stat(filepath.Dir(part)); !os.IsNotExist(err) {
+					t.Fatalf("canceled task directory still exists: %v", err)
+				}
+				return
+			}
+			request("POST", path+"/resume", "", http.StatusAccepted)
+			a.siteVideos.work.Wait()
+			select {
+			case got := <-rangeRequests:
+				if got != fmt.Sprintf("bytes=%d-", half) {
+					t.Fatalf("resumed range: %s", got)
+				}
+			default:
+				t.Fatal("no range requested")
+			}
+			w = request("GET", path+"/download", "", http.StatusOK)
+			if !bytes.Equal(w.Body.Bytes(), media) {
+				t.Fatal("incorrect resumed media")
+			}
+		})
 	}
 }

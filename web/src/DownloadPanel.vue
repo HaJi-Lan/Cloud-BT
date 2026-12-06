@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, ref, shallowRef } from 'vue'
+import { nextTick, onMounted, onUnmounted, ref, shallowRef } from 'vue'
 import { api, APIError, errorMessage, taskURL } from './api'
 import type { Task, TaskFile, VideoFile } from './api'
 import { percent, pollWhenVisible, size } from './display'
@@ -19,13 +19,14 @@ const diskLow = ref(false)
 const magnet = ref('')
 const magnetInput = ref<HTMLInputElement>()
 const torrentInput = ref<HTMLInputElement>()
-const torrent = shallowRef<File>()
+const draggingFiles = ref(false)
 const submitting = ref(false)
 const notice = ref({ text: '', error: false })
 const taskActions = ref(new Map<string, string>())
 let activeTasks = false
 let refreshing = false
 let pendingRefresh = false
+let dragDepth = 0
 
 function taskState(task: Task) {
   return task.diskState || (task.metadataPercentComplete < 1 && task.status !== 0
@@ -116,36 +117,93 @@ async function refreshDisk() {
   }
 }
 
-function selectTorrent() {
-  torrent.value = torrentInput.value?.files?.[0]
-  notice.value = { text: '', error: false }
+function isFileDrag(event: DragEvent) {
+  return event.dataTransfer?.types.includes('Files') === true
 }
 
-function clearTorrent() {
-  if (torrentInput.value) torrentInput.value.value = ''
-  selectTorrent()
-  magnetInput.value?.focus()
+function enterFiles(event: DragEvent) {
+  if (!isFileDrag(event)) return
+  dragDepth++
+  draggingFiles.value = true
 }
 
-async function addDownload() {
-  if (submitting.value) return
-  const file = torrent.value
-  const source = file || magnet.value.trim()
-  if (!source) {
-    notice.value = { text: '请粘贴磁力链接或选择种子文件', error: true }
-    magnetInput.value?.focus()
-    return
+function leaveFiles(event: DragEvent) {
+  if (!isFileDrag(event)) return
+  dragDepth = Math.max(0, dragDepth - 1)
+  draggingFiles.value = dragDepth > 0
+}
+
+function hoverFiles(event: DragEvent) {
+  if (!isFileDrag(event) || !event.dataTransfer) return
+  event.preventDefault()
+  event.dataTransfer.dropEffect = submitting.value ? 'none' : 'copy'
+}
+
+function dropFiles(event: DragEvent) {
+  if (!isFileDrag(event)) return
+  event.preventDefault()
+  dragDepth = 0
+  draggingFiles.value = false
+  void addTorrents(Array.from(event.dataTransfer?.files ?? []))
+}
+
+onMounted(() => {
+  window.addEventListener('dragenter', enterFiles)
+  window.addEventListener('dragleave', leaveFiles)
+  window.addEventListener('dragover', hoverFiles)
+  window.addEventListener('drop', dropFiles)
+})
+
+onUnmounted(() => {
+  window.removeEventListener('dragenter', enterFiles)
+  window.removeEventListener('dragleave', leaveFiles)
+  window.removeEventListener('dragover', hoverFiles)
+  window.removeEventListener('drop', dropFiles)
+})
+
+function selectTorrents() {
+  const input = torrentInput.value
+  if (!input?.files?.length) return
+  const files = Array.from(input.files)
+  input.value = ''
+  void addTorrents(files)
+}
+
+async function addTorrents(files: File[]) {
+  if (submitting.value || !files.length) return
+  submitting.value = true
+  const errors: string[] = []
+  let added = 0
+  notice.value = { text: '正在添加种子文件…', error: false }
+  for (const file of files) {
+    try {
+      if (!file.name.toLowerCase().endsWith('.torrent')) throw new Error('请选择 .torrent 文件')
+      if (file.size > 8 * 1024 * 1024) throw new Error('种子文件大小上限为 8 MiB')
+      await api<Task>('/api/torrent', file)
+      added++
+    } catch (error) {
+      errors.push(file.name + '：' + errorMessage(error))
+    }
   }
-  if (file && file.size > 8 * 1024 * 1024) {
-    notice.value = { text: '种子文件大小上限为 8 MiB', error: true }
+  notice.value = { text: [added ? `已添加 ${added} 个种子任务` : '', ...errors].filter(Boolean).join('\n'), error: errors.length > 0 }
+  submitting.value = false
+  void refresh()
+  void refreshDisk()
+}
+
+async function addMagnet() {
+  if (submitting.value) return
+  const source = magnet.value.trim()
+  if (!source) {
+    notice.value = { text: '请粘贴磁力链接', error: true }
+    magnetInput.value?.focus()
     return
   }
   submitting.value = true
   notice.value = { text: '', error: false }
   try {
-    const task = await api<Task>(file ? '/api/torrent' : '/api/magnet', source)
+    const task = await api<Task>('/api/magnet', source)
     magnet.value = ''
-    clearTorrent()
     notice.value = { text: '已添加任务 ' + task.name, error: false }
     void refresh()
   } catch (error) {
@@ -163,31 +221,28 @@ pollWhenVisible(refreshDisk, () => 30000)
 
 <template>
   <div id="dashboard">
-    <section class="panel composer" aria-labelledby="add-title">
+    <section class="panel composer" :class="{ 'torrent-dragging': draggingFiles && !submitting }" aria-labelledby="add-title">
       <header class="section-head">
         <h2 id="add-title">新建下载</h2>
         <span id="connection" role="status"
           :class="{ online: connection.online === true, error: connection.online === false }">{{ connection.message }}</span>
       </header>
-      <form id="download-form" @submit.prevent="addDownload">
+      <form id="download-form" @submit.prevent="addMagnet">
         <div class="download-controls">
-          <div class="download-source">
-            <input v-show="!torrent" id="magnet" ref="magnetInput" v-model="magnet" type="text" aria-label="磁力链接"
-              placeholder="粘贴磁力链接，或选择种子文件" maxlength="16384" autocomplete="off" spellcheck="false" :disabled="submitting">
-            <div v-if="torrent" id="selected-torrent" class="selected-torrent">
-              <span id="torrent-name">{{ torrent.name }}</span>
-              <button id="clear-torrent" type="button" class="secondary" :disabled="submitting" @click="clearTorrent">清除种子</button>
-            </div>
-          </div>
+          <input id="magnet" ref="magnetInput" v-model="magnet" type="text" aria-label="磁力链接"
+            placeholder="粘贴磁力链接" maxlength="16384" autocomplete="off" spellcheck="false" :disabled="submitting">
           <div class="download-actions">
-            <input id="torrent" ref="torrentInput" type="file" accept=".torrent,application/x-bittorrent" hidden
-              :disabled="submitting" @change="selectTorrent">
-            <button id="choose-torrent" type="button" class="secondary" :disabled="submitting" @click="torrentInput?.click()">选择种子</button>
             <button id="add-download" type="submit" :disabled="submitting">添加下载</button>
           </div>
         </div>
-        <p v-if="notice.text" id="notice" role="status" :class="{ error: notice.error }">{{ notice.text }}</p>
       </form>
+      <div class="torrent-drop">
+        <p>{{ draggingFiles && !submitting ? '松开鼠标即可添加种子' : '拖入 .torrent 文件，自动添加下载' }}</p>
+        <input id="torrent" ref="torrentInput" type="file" accept=".torrent,application/x-bittorrent" hidden multiple
+          :disabled="submitting" @change="selectTorrents">
+        <button id="choose-torrent" type="button" class="secondary" :disabled="submitting" @click="torrentInput?.click()">选择种子</button>
+      </div>
+      <p v-if="notice.text" id="notice" class="download-notice" role="status" :class="{ error: notice.error }">{{ notice.text }}</p>
     </section>
 
     <section class="panel task-panel" aria-labelledby="tasks-title">
