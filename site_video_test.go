@@ -123,3 +123,74 @@ func TestWebsiteVideoOnlyFollowsPublicHTTPLinks(t *testing.T) {
 		t.Fatal("client accepted a local network destination")
 	}
 }
+
+func TestPageVideoLinksReadsPlayerConfigAndVideoObject(t *testing.T) {
+	page, err := parseVideoURL("https://media.example/playlist/page?private=test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	links := pageVideoLinks(strings.NewReader(`
+		<video data-src="/lazy.mp4"></video>
+		<script>const flashvars = {
+			tags: { template: "literal closing brace }", count: 2 },
+			"video_alt_url": '/alternate.mp4',
+			video_url: "https:\/\/media.example\/main.mp4?x=1\u0026y=2",
+			'video_alt_url2': 'http://127.0.0.1/internal',
+		};</script>
+		<script type="application/ld+json">{"@graph":[
+			{"@type":"WebPage","contentUrl":"/page"},
+			{"@type":["CreativeWork","VideoObject"],"contentUrl":"../structured.mp4"}
+		]}</script>
+		<script>const video_url = '/unrelated.mp4';</script>
+	`), page)
+	var got []string
+	for _, link := range links {
+		got = append(got, link.RequestURI())
+	}
+	if strings.Join(got, ",") != "/lazy.mp4,/main.mp4?x=1&y=2,/alternate.mp4,/structured.mp4" {
+		t.Fatalf("video candidates: %v", got)
+	}
+}
+
+type videoTestTransport func(*http.Request) (*http.Response, error)
+
+func (transport videoTestTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	return transport(request)
+}
+
+func TestXPublicVideoResolution(t *testing.T) {
+	target, err := parseVideoURL("https://x.com/account/status/2128723285957660861/video/1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Transport: videoTestTransport(func(request *http.Request) (*http.Response, error) {
+		switch request.URL.Hostname() {
+		case "cdn.syndication.twimg.com":
+			if token := request.URL.Query().Get("token"); token != "55rkxjid8je" {
+				t.Fatalf("embed token: %q", token)
+			}
+			body := `{"__typename":"Tweet","mediaDetails":[{"video_info":{"variants":[
+				{"content_type":"application/x-mpegURL","url":"https://video.twimg.com/stream.m3u8"},
+				{"content_type":"video/mp4","bitrate":200,"url":"https://video.twimg.com/small.mp4"},
+				{"content_type":"video/mp4","bitrate":1000,"url":"https://video.twimg.com/big.mp4"}
+			]}}]}`
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Request: request}, nil
+		case "video.twimg.com":
+			if request.URL.Path != "/big.mp4" {
+				t.Fatalf("unexpected media URL: %s", request.URL)
+			}
+			media := []byte("\x00\x00\x00\x18ftypisom")
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(media)), Request: request}, nil
+		default:
+			return nil, fmt.Errorf("unexpected hostname %s", request.URL.Hostname())
+		}
+	})}
+	video, err := resolveSiteVideo(context.Background(), client, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	video.response.Body.Close()
+	if video.name != "big.mp4" {
+		t.Fatalf("video name: %q", video.name)
+	}
+}

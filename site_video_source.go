@@ -19,6 +19,13 @@ import (
 )
 
 const maxVideoPageSize = 2 << 20
+const videoSourceAccept = "video/*,text/html;q=0.9,*/*;q=0.5"
+
+var (
+	errNoPageVideo                = errors.New("未找到可下载的视频文件。请尝试 MP4、WebM、MKV、MOV 等公开直链")
+	errVideoCandidatesUnavailable = errors.New("已找到视频地址，但来源未返回可下载的视频文件。地址可能已失效或需要登录")
+	errVideoPlaylist              = errors.New("找到的资源是 M3U8 分段流，当前需要可直接下载的视频文件")
+)
 
 func parseVideoURL(text string) (*url.URL, error) {
 	target, err := url.Parse(text)
@@ -64,13 +71,16 @@ type resolvedVideo struct {
 	ext      string
 }
 
-func requestVideoSource(ctx context.Context, client *http.Client, target *url.URL) (*http.Response, error) {
+func requestVideoSource(ctx context.Context, client *http.Client, target *url.URL, accept, referer string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 	if err != nil {
 		return nil, errors.New("无法读取视频网址")
 	}
 	req.Header.Set("User-Agent", "Cloud-BT/1.0")
-	req.Header.Set("Accept", "video/*,text/html;q=0.9,*/*;q=0.5")
+	req.Header.Set("Accept", accept)
+	if referer != "" {
+		req.Header.Set("Referer", referer)
+	}
 	response, err := client.Do(req)
 	if err != nil {
 		return nil, errors.New("无法访问视频来源，请检查网址和服务器网络")
@@ -83,7 +93,14 @@ func requestVideoSource(ctx context.Context, client *http.Client, target *url.UR
 }
 
 func resolveSiteVideo(ctx context.Context, client *http.Client, target *url.URL) (*resolvedVideo, error) {
-	response, err := requestVideoSource(ctx, client, target)
+	if id, index := xVideoPost(target); id != 0 {
+		links, err := xVideoLinks(ctx, client, id, index)
+		if err != nil {
+			return nil, err
+		}
+		return resolveVideoLinks(ctx, client, links, "https://x.com/")
+	}
+	response, err := requestVideoSource(ctx, client, target, videoSourceAccept, "")
 	if err != nil {
 		return nil, err
 	}
@@ -92,18 +109,32 @@ func resolveSiteVideo(ctx context.Context, client *http.Client, target *url.URL)
 		return video, nil
 	}
 	sample, _ := reader.Peek(512)
+	if isVideoPlaylist(sample) {
+		response.Body.Close()
+		return nil, errVideoPlaylist
+	}
 	mediaType, _, _ := mime.ParseMediaType(response.Header.Get("Content-Type"))
 	if mediaType != "text/html" && mediaType != "application/xhtml+xml" && !strings.HasPrefix(http.DetectContentType(sample), "text/html") {
 		response.Body.Close()
 		return nil, errors.New("此地址未返回受支持的视频文件，请使用视频直链或可公开访问的播放页")
 	}
-	links := pageVideoLinks(io.LimitReader(reader, maxVideoPageSize), response.Request.URL)
+	page := response.Request.URL
+	links := pageVideoLinks(io.LimitReader(reader, maxVideoPageSize), page)
 	response.Body.Close()
+	origin := url.URL{Scheme: page.Scheme, Host: page.Host, Path: "/"}
+	return resolveVideoLinks(ctx, client, links, origin.String())
+}
+
+func resolveVideoLinks(ctx context.Context, client *http.Client, links []*url.URL, referer string) (*resolvedVideo, error) {
+	if len(links) == 0 {
+		return nil, errNoPageVideo
+	}
+	foundPlaylist := false
 	for _, link := range links {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		response, err := requestVideoSource(ctx, client, link)
+		response, err := requestVideoSource(ctx, client, link, videoSourceAccept, referer)
 		if err != nil {
 			continue
 		}
@@ -111,18 +142,28 @@ func resolveSiteVideo(ctx context.Context, client *http.Client, target *url.URL)
 		if video := identifySiteVideo(response, reader); video != nil {
 			return video, nil
 		}
+		sample, _ := reader.Peek(512)
+		foundPlaylist = foundPlaylist || isVideoPlaylist(sample)
 		response.Body.Close()
 	}
-	return nil, errors.New("未找到可下载的视频文件。请尝试 MP4、WebM、MKV、MOV 等公开直链")
+	if foundPlaylist {
+		return nil, errVideoPlaylist
+	}
+	return nil, errVideoCandidatesUnavailable
+}
+
+func isVideoPlaylist(sample []byte) bool {
+	return bytes.HasPrefix(bytes.TrimSpace(sample), []byte("#EXTM3U"))
 }
 
 func pageVideoLinks(reader io.Reader, page *url.URL) []*url.URL {
 	tokenizer := html.NewTokenizer(reader)
-	var candidates []string
+	var candidates, scriptCandidates []string
 	inVideo := false
+	var scriptType string
 	base := page
 	hasBase := false
-	for len(candidates) < 16 {
+	for {
 		kind := tokenizer.Next()
 		if kind == html.ErrorToken {
 			break
@@ -131,6 +172,15 @@ func pageVideoLinks(reader io.Reader, page *url.URL) []*url.URL {
 			tag, _ := tokenizer.TagName()
 			if string(tag) == "video" {
 				inVideo = false
+			}
+			if string(tag) == "script" {
+				scriptType = ""
+			}
+			continue
+		}
+		if kind == html.TextToken {
+			if scriptType != "" && len(scriptCandidates) < 32 {
+				scriptCandidates = append(scriptCandidates, scriptVideoLinks(scriptType, tokenizer.Text())...)
 			}
 			continue
 		}
@@ -141,10 +191,17 @@ func pageVideoLinks(reader io.Reader, page *url.URL) []*url.URL {
 		switch tag.Data {
 		case "video":
 			inVideo = kind == html.StartTagToken
-			candidates = append(candidates, htmlAttr(tag, "src"))
+			candidates = appendVideoTagLinks(candidates, tag)
 		case "source":
 			if inVideo {
-				candidates = append(candidates, htmlAttr(tag, "src"))
+				candidates = appendVideoTagLinks(candidates, tag)
+			}
+		case "script":
+			if kind == html.StartTagToken && htmlAttr(tag, "src") == "" {
+				scriptType = "inline"
+				if strings.EqualFold(htmlAttr(tag, "type"), "application/ld+json") {
+					scriptType = "json-ld"
+				}
 			}
 		case "meta":
 			key := htmlAttr(tag, "property")
@@ -153,7 +210,9 @@ func pageVideoLinks(reader io.Reader, page *url.URL) []*url.URL {
 			}
 			switch strings.ToLower(key) {
 			case "og:video", "og:video:url", "og:video:secure_url", "twitter:player:stream":
-				candidates = append(candidates, htmlAttr(tag, "content"))
+				if content := htmlAttr(tag, "content"); content != "" {
+					candidates = append(candidates, content)
+				}
 			}
 		case "base":
 			if !hasBase {
@@ -167,14 +226,11 @@ func pageVideoLinks(reader io.Reader, page *url.URL) []*url.URL {
 				}
 			}
 		}
-		if len(candidates) > 0 && candidates[len(candidates)-1] == "" {
-			candidates = candidates[:len(candidates)-1]
-		}
 	}
 	seen := map[string]bool{page.String(): true}
 	var links []*url.URL
-	for _, candidate := range candidates {
-		if len(candidate) > 4096 {
+	for _, candidate := range append(candidates, scriptCandidates...) {
+		if candidate == "" || len(candidate) > 4096 {
 			continue
 		}
 		resolved, err := base.Parse(candidate)
@@ -185,9 +241,21 @@ func pageVideoLinks(reader io.Reader, page *url.URL) []*url.URL {
 		if err == nil && !seen[link.String()] {
 			links = append(links, link)
 			seen[link.String()] = true
+			if len(links) == 16 {
+				break
+			}
 		}
 	}
 	return links
+}
+
+func appendVideoTagLinks(candidates []string, tag html.Token) []string {
+	for _, attribute := range []string{"src", "data-src"} {
+		if source := htmlAttr(tag, attribute); source != "" {
+			candidates = append(candidates, source)
+		}
+	}
+	return candidates
 }
 
 func htmlAttr(tag html.Token, key string) string {
