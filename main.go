@@ -312,12 +312,20 @@ func validMagnet(link string) bool {
 	return false
 }
 
+func normalizeMagnet(link string) string {
+	link = strings.TrimSpace(link)
+	if topicPattern.MatchString("urn:btih:" + link) {
+		return "magnet:?xt=urn:btih:" + link
+	}
+	return link
+}
+
 func (a *app) addMagnet(w http.ResponseWriter, r *http.Request) {
 	data, ok := readBody(w, r, 16<<10)
 	if !ok {
 		return
 	}
-	link := strings.TrimSpace(string(data))
+	link := normalizeMagnet(string(data))
 	if !validMagnet(link) {
 		apiError(w, http.StatusBadRequest, "请输入有效的磁力链接")
 		return

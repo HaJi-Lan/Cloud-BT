@@ -233,7 +233,7 @@ pollWhenVisible(refreshDisk, () => 30000)
       <form id="download-form" @submit.prevent="addMagnet">
         <div class="download-controls">
           <input id="magnet" ref="magnetInput" v-model="magnet" type="text" aria-label="磁力链接"
-            placeholder="粘贴磁力链接" maxlength="16384" autocomplete="off" spellcheck="false" :disabled="submitting">
+            placeholder="输入 BTIH 哈希或粘贴磁力链接" maxlength="16384" autocomplete="off" spellcheck="false" :disabled="submitting">
           <div class="download-actions">
             <button id="add-download" type="submit" :disabled="submitting">添加下载</button>
           </div>
